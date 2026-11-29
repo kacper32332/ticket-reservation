@@ -4,7 +4,9 @@ apiVersion: v1
 kind: Service
 metadata:
   name: booking-api
-  labels: {{- include "ticketline.labels" . | nindent 4 }}
+  labels:
+    {{- include "ticketline.labels" . | nindent 4 }}
+    {{- include "ticketline.selector" (dict "component" "booking-api") | nindent 4 }}
 spec:
   selector: {{- include "ticketline.selector" (dict "component" "booking-api") | nindent 4 }}
   ports:
@@ -42,7 +44,7 @@ spec:
             httpGet: { path: /health, port: http }
             periodSeconds: 5
           livenessProbe:
-            httpGet: { path: /health, port: http }
+            httpGet: { path: /health/live, port: http }
             initialDelaySeconds: 10
             periodSeconds: 10
           resources: {{- toYaml $c.resources | nindent 12 }}

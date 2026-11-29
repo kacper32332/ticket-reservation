@@ -26,6 +26,9 @@ spec:
         - name: worker
           image: {{ include "ticketline.image" (dict "root" . "name" "worker") }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: metrics # prometheus_client.start_http_server (worker/metrics.py)
+              containerPort: 9100
           env:
             {{- include "ticketline.dbEnv" . | nindent 12 }}
             {{- include "ticketline.redisEnv" . | nindent 12 }}
@@ -46,16 +49,33 @@ spec:
     name: worker
   minReplicaCount: {{ $c.autoscaling.minReplicas }}
   maxReplicaCount: {{ $c.autoscaling.maxReplicas }}
-  pollingInterval: {{ $c.autoscaling.pollingInterval }}
-  cooldownPeriod: {{ $c.autoscaling.cooldownPeriod }}
+  # Przy minReplicaCount >= 1 o skalowaniu 1..N decyduje HPA utworzony przez KEDA (cykl kontrolera
+  # HPA ~15 s), a nie pollingInterval/cooldownPeriod - te działają tylko dla przejścia 0 <-> 1.
+  # Dlatego tempo reakcji ustawiamy przez behavior HPA.
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies:
+            - type: Percent
+              value: 100
+              periodSeconds: 15
+        scaleDown:
+          stabilizationWindowSeconds: {{ $c.autoscaling.scaleDownStabilizationSeconds }}
   triggers:
     - type: redis-streams
       metadata:
-        address: redis:6379
+        # Pełna nazwa DNS: zapytania wykonuje operator KEDA z namespace "keda",
+        # gdzie krótka nazwa "redis" się nie rozwiązuje.
+        address: redis.{{ .Release.Namespace }}.svc.cluster.local:6379
         stream: ticket:stream
-        consumerGroup: booking-workers
-        # lagCount = wiadomości jeszcze nieodczytane przez grupę (wymaga Redis 7+).
-        # Worker usuwa tylko wiadomości już dostarczone (XACK + XDEL), więc lag pozostaje poprawny.
-        lagCount: {{ $c.autoscaling.lagCount | quote }}
-        activationLagCount: {{ $c.autoscaling.activationLagCount | quote }}
+        # Celowo BEZ consumerGroup: jego obecność przełącza scaler w tryb pendingEntriesCount
+        # (wiadomości w trakcie, domyślnie 5 na pod) i streamLength jest ignorowane
+        # (dokumentacja KEDA 2.21; zmierzone: cel HPA "5" zamiast 50).
+        # streamLength (XLEN), a NIE lagCount: workery robią XDEL w dowolnej kolejności, więc
+        # w środku strumienia zostają "dziury" i Redis zwraca lag = nil, co KEDA czyta jako 0
+        # (zmierzone: lag nil przy XLEN = 1800, KEDA skalowała tylko do 2 podów).
+        # Przy XACK + XDEL po zapisie XLEN = czekające + w trakcie przetwarzania - dokładnie zaległość.
+        streamLength: {{ $c.autoscaling.targetStreamLength | quote }}
 {{- end }}

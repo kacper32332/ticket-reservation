@@ -78,10 +78,10 @@ worker:
     enabled: true
     minReplicas: 1
     maxReplicas: 10
-    lagCount: 50 # docelowa liczba nieprzeczytanych wiadomości na jeden pod
-    activationLagCount: 0
-    pollingInterval: 5 # s, domyślnie w KEDA 30 s - za wolno na flash crowd
-    cooldownPeriod: 60
+    targetStreamLength: 50 # docelowa długość kolejki (XLEN) na jeden pod
+    # Po skoku ruchu nie zdejmujemy podów od razu (unikamy oscylacji). Tempo skalowania w górę
+    # wyznacza HPA (~15 s), patrz komentarz w templates/worker.yaml.
+    scaleDownStabilizationSeconds: 120
   resources:
     requests: { cpu: 200m, memory: 128Mi }
     limits: { cpu: "1", memory: 256Mi }
@@ -91,3 +91,8 @@ ingress:
   className: traefik # wbudowany w k3s
   host: "" # pusty = dowolny host (http://localhost:8080 w k3d)
 
+
+monitoring:
+  # ServiceMonitor/PodMonitor (tylko gdy w klastrze jest kube-prometheus-stack) + dashboard Grafany.
+  enabled: true
+  scrapeInterval: 5s

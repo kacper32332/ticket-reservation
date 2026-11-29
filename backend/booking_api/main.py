@@ -5,8 +5,10 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from booking_api.producer import enqueue_booking
+from shared.observability import instrument
 from shared.redis_client import create_redis, status_key
 from shared.schemas import TicketRequest, TicketRequestStatus
 
@@ -28,13 +30,23 @@ app.add_middleware(
 )
 
 
+instrument(app)  # /metrics: RPS i czasy odpowiedzi
+
+
+@app.get("/health/live")
+async def liveness():
+    """Liveness: proces odpowiada (bez sprawdzania Redisa - patrz Core API)."""
+    return {"status": "alive"}
+
+
 @app.get("/health")
 async def health(request: Request):
+    """Readiness: bez Redisa pod nie przyjmie rezerwacji, więc 503 = wyjęcie z Service."""
     try:
         await request.app.state.redis.ping()
         return {"status": "healthy", "redis": "connected"}
     except Exception:
-        return {"status": "degraded", "redis": "unavailable"}
+        return JSONResponse(status_code=503, content={"status": "degraded", "redis": "unavailable"})
 
 
 @app.post("/api/ticket-requests", status_code=202)

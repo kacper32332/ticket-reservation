@@ -1,0 +1,78 @@
+# kube-prometheus-stack (Prometheus Operator + Prometheus + Grafana + kube-state-metrics),
+# odchudzony pod lokalny klaster k3d (Docker Desktop ~8 GB RAM).
+#
+# Instalacja (z katalogu głównego repo, jedna linia):
+#   helm upgrade --install monitoring prometheus-community/kube-prometheus-stack -n monitoring --create-namespace -f k8s/monitoring-values.yaml --wait
+# Grafana:  kubectl -n monitoring port-forward svc/monitoring-grafana 3000:80   ->  http://localhost:3000
+#
+# Dlaczego kube-prometheus-stack: standard w K8s, ServiceMonitor/PodMonitor jako zasoby (konfiguracja
+# scrapowania żyje w charcie aplikacji), w pakiecie kube-state-metrics (liczba podów, decyzje HPA)
+# i metryki kontenerów z cAdvisora (CPU podów). Alternatywa: goły Prometheus + ręczne scrape_configs.
+
+# Bez alertów - w pracy interesują nas wykresy, nie powiadomienia.
+alertmanager:
+  enabled: false
+defaultRules:
+  create: false
+
+# k3s trzyma te komponenty w jednym procesie i nie wystawia ich metryk w standardowy sposób -
+# bez wyłączenia Prometheus pokazywałby niedziałające targety.
+kubeControllerManager:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeProxy:
+  enabled: false
+kubeEtcd:
+  enabled: false
+# Węzły k3d to kontenery - metryki kontenerów (cAdvisor) wystarczą.
+nodeExporter:
+  enabled: false
+
+prometheus:
+  prometheusSpec:
+    # Flash crowd trwa sekundy - domyślne 30 s zgubiłoby kształt skoku.
+    scrapeInterval: 5s
+    evaluationInterval: 5s
+    retention: 3d
+    # Bierz ServiceMonitory / PodMonitory z każdego namespace, bez wymaganej etykiety "release".
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    resources:
+      requests: { cpu: 200m, memory: 512Mi }
+      limits: { memory: 1536Mi }
+
+grafana:
+  adminPassword: admin # tylko lokalnie
+  defaultDashboardsEnabled: true # gotowe dashboardy K8s (CPU/pamięć podów, węzły)
+  defaultDashboardsTimezone: browser
+  sidecar:
+    dashboards:
+      enabled: true
+      # ConfigMapy z tą etykietą w dowolnym namespace są ładowane jako dashboardy
+      # (dashboard Ticketline jest w charcie aplikacji).
+      label: grafana_dashboard
+      labelValue: "1"
+      searchNamespace: ALL
+  # Grafana 13 po restarcie klastra startuje kilka minut (migracje, indeksowanie). Domyślny liveness
+  # z charta zabija ją po 70 s i jednej nieudanej próbie -> pętla restartów, port 3000 nigdy nie
+  # odpowiada (zaobserwowane 2026-11-29). Dajemy do ~10 min na start.
+  livenessProbe:
+    httpGet: { path: /api/health, port: grafana }
+    initialDelaySeconds: 60
+    periodSeconds: 10
+    timeoutSeconds: 30
+    failureThreshold: 60
+  resources:
+    requests: { cpu: 50m, memory: 256Mi }
+    limits: { memory: 768Mi }
+
+prometheusOperator:
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { memory: 256Mi }
+
+kube-state-metrics:
+  resources:
+    requests: { cpu: 20m, memory: 64Mi }
+    limits: { memory: 192Mi }

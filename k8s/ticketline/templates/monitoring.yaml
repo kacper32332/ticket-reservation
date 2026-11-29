@@ -1,0 +1,49 @@
+{{- /*
+Konfiguracja scrapowania dla Prometheus Operatora (kube-prometheus-stack, k8s/monitoring-values.yaml).
+Renderowane tylko, gdy w klastrze są CRD monitoring.coreos.com - bez monitoringu chart nadal działa.
+*/ -}}
+{{- if and .Values.monitoring.enabled (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1") }}
+{{- range $svc := list "core-api" "booking-api" }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $svc }}
+  labels: {{- include "ticketline.labels" $ | nindent 4 }}
+spec:
+  selector:
+    matchLabels: {{- include "ticketline.selector" (dict "component" $svc) | nindent 6 }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ $.Values.monitoring.scrapeInterval }}
+{{- end }}
+---
+# Worker nie ma Service (nie przyjmuje ruchu), więc PodMonitor zamiast ServiceMonitor.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: worker
+  labels: {{- include "ticketline.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels: {{- include "ticketline.selector" (dict "component" "worker") | nindent 6 }}
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ .Values.monitoring.scrapeInterval }}
+{{- end }}
+{{- if .Values.monitoring.enabled }}
+---
+# Dashboard ładowany automatycznie przez sidecar Grafany (etykieta grafana_dashboard=1).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ticketline-dashboard
+  labels:
+    {{- include "ticketline.labels" . | nindent 4 }}
+    grafana_dashboard: "1"
+data:
+  ticketline.json: |-
+{{ .Files.Get "dashboards/ticketline.json" | indent 4 }}
+{{- end }}

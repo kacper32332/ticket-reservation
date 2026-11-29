@@ -39,6 +39,7 @@ from shared.redis_client import (
     ensure_consumer_group,
 )
 from shared.schemas import QueuedBooking
+from worker.metrics import DEAD_LETTERED, MESSAGES_FAILED, MESSAGES_RECLAIMED, start_metrics_server
 from worker.services import BookingResult
 from worker.tasks import process_booking, save_status
 
@@ -76,6 +77,7 @@ async def acknowledge(redis: Redis, message_id: str) -> None:
 async def dead_letter(redis: Redis, message_id: str, fields: dict[str, str], error: str) -> None:
     """Przenosi wiadomość do ticket:dead i oznacza żądanie jako odrzucone."""
     log.error("dead letter %s: %s %s", message_id, error, fields)
+    DEAD_LETTERED.labels(error.split(":")[0]).inc()  # bez liczby prób - ograniczona liczba serii
     async with redis.pipeline(transaction=True) as pipe:
         pipe.xadd(DEAD_LETTER_KEY, {**fields, "source_id": message_id, "error": error})
         pipe.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
@@ -111,6 +113,7 @@ async def process_batch(redis: Redis, messages: list[Message]) -> None:
         if isinstance(result, Exception):
             # Bez XACK: wiadomość zostaje w PEL i wróci przez XAUTOCLAIM.
             log.error("failed to process %s: %r", message_id, result)
+            MESSAGES_FAILED.inc()
 
 
 async def drain_own_pending(redis: Redis) -> None:
@@ -143,6 +146,7 @@ async def reclaim_orphans(redis: Redis) -> None:
         )
         if messages:
             log.warning("claimed %d orphaned messages", len(messages))
+            MESSAGES_RECLAIMED.inc(len(messages))
             to_process: list[Message] = []
             for message_id, fields in messages:
                 info = await redis.xpending_range(
@@ -181,6 +185,7 @@ async def run() -> None:
             pass
 
     await ensure_consumer_group(redis)
+    start_metrics_server()
     log.info("ticket worker %s online (group=%s, batch=%d)", CONSUMER_NAME, CONSUMER_GROUP, BATCH_SIZE)
     next_claim = 0.0
     try:

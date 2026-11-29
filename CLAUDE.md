@@ -64,8 +64,11 @@ Podział wg **charakterystyki obciążenia**:
    bezczynnych > 30 s, po > 5 próbach albo przy złym formacie → strumień `ticket:dead`
    (status `rejected`/`processing_failed`). Nazwa konsumenta = hostname (nazwa poda). SIGTERM: dokończenie
    paczki + `XGROUP DELCONSUMER`, jeśli PEL pusty. Parametry: `WORKER_BATCH_SIZE`, `WORKER_CLAIM_IDLE_MS`,
-   `WORKER_CLAIM_INTERVAL`, `WORKER_MAX_DELIVERIES`. Skalowanie: **KEDA scaler `redis-streams`**
-   (`lagCount`/`pendingEntriesCount`). **Arq odrzucony** — sorted set, którego KEDA nie widzi.
+   `WORKER_CLAIM_INTERVAL`, `WORKER_MAX_DELIVERIES`. Skalowanie: **KEDA scaler `redis-streams`
+   w trybie `streamLength` (XLEN), bez `consumerGroup`** — zmierzone 2026-11-29: `lagCount` nie działa,
+   bo XDEL w dowolnej kolejności zostawia „dziury” i Redis zwraca `lag = nil` (KEDA czyta 0, skalowała
+   tylko do 2 podów); samo podanie `consumerGroup` przełącza scaler w `pendingEntriesCount` (domyślnie 5).
+   **Arq odrzucony** — sorted set, którego KEDA nie widzi.
 4. **Status rezerwacji w Redisie:** hash `booking:{request_id}` (`status`, opcjonalnie `reason`, TTL 1 h).
    Klient odpytuje `GET /api/ticket-requests/{id}` w Booking API (czyta tylko Redisa).
 5. **Schemat bazy: źródłem prawdy jest `db/init.sql`.** Modele SQLAlchemy w `shared/models.py` tylko go
@@ -161,8 +164,12 @@ docker compose down -v            # reset bazy (init.sql wykonuje się tylko na 
   Helm 4.1 zainstalowany. **Wdrożenie:** `.\k8s\deploy.ps1` (build → `k3d image import` → helm →
   rollout restart; `-SkipBuild`, `-Values values-static.yaml`), namespace `ticketline`. Smoke test
   w klastrze: `kubectl -n ticketline exec deploy/core-api -- python scripts/smoke_check.py` (obraz Core API
-  zawiera `scripts/`; Service'y na porcie 8000, więc domyślne adresy działają). Ostatni wynik: 20/20 OK.
-  KEDA jeszcze niezainstalowana — bez niej worker ma stałe `worker.replicas` (szczegóły: `k8s/README.md`).
+  zawiera `scripts/`; Service'y na porcie 8000, więc domyślne adresy działają). Ostatni wynik: 20/20 OK
+  (także 6000 żądań / 3000 miejsc). **KEDA 2.21.1** zainstalowana w namespace `keda` (`k8s/README.md`).
+  **Grafana:** `kubectl -n monitoring port-forward svc/monitoring-grafana 3000:80` → http://localhost:3000
+  (`admin`/`admin`, dashboard „Ticketline — flash crowd”).
+  Pomiar przepustowości zapisu: `kubectl -n ticketline exec deploy/core-api -- python scripts/throughput_check.py --events 4`.
+  Health: `/health` = readiness (503 bez bazy/Redisa), `/health/live` = liveness (nie sprawdza zależności).
 - Hot reload: backend przez bind mount `./backend:/app` + `--reload`; frontend przez bind mount
   + `VITE_USE_POLLING=true` (Docker na Windowsie nie przekazuje zdarzeń plików).
 - Frontend woła Core API (`VITE_CORE_URL`, domyślnie `http://localhost:8001`) i Booking API
@@ -188,16 +195,22 @@ i dobrze wygląda na zrzutach” i wraca dopiero po pomiarach. Nie dodajemy rzec
       z kontem (`bookings.user_id` puste) — można weryfikować JWT w Booking API bez bazy.
 
 **Do zrobienia (w kolejności):**
-1. [~] **Kubernetes + Helm** — zrobione: klaster k3d, chart `k8s/ticketline` (wszystko poniżej poza
-       KEDA w klastrze), `deploy.ps1`, smoke test 20/20 w klastrze. Zostało: instalacja KEDA i sprawdzenie
-       ScaledObject pod obciążeniem, readiness Core API zwracające 503 przy braku bazy. Plan pierwotny: Chart: postgres,
+1. [x] **Kubernetes + Helm** — klaster k3d, chart `k8s/ticketline`, `deploy.ps1`, KEDA, readiness 503.
+       Pierwszy test skalowania (6000 żądań, 2026-11-29): worker 1→2→4→8→10 podów (pierwsza reakcja ~19 s,
+       potem +100% co 15 s), ale **tempo opróżniania kolejki stałe ~75–80/s niezależnie od liczby podów**
+       — przyczyna zdiagnozowana w punkcie 6. Plan pierwotny: Chart: postgres,
        redis, core-api i booking-api (Deployment + HPA po CPU), worker (KEDA `ScaledObject`, scaler
        `redis-streams`, `lagCount`), Ingress. Obowiązkowo: `resources.requests/limits`, readiness/liveness
        probe'y, metrics-server, `terminationGracePeriodSeconds` workera ≥ 30 s, sekrety (`JWT_SECRET`,
        hasła) w `Secret`. `maxReplicas × (DB_POOL_SIZE + DB_MAX_OVERFLOW)` < `max_connections`.
-2. [ ] **Prometheus + Grafana** (np. kube-prometheus-stack): `prometheus-fastapi-instrumentator`
-       w API, metryki kolejki (XLEN, lag, PEL) i workera (przetworzone/s), dashboard: p95, RPS, liczba
-       podów, głębokość kolejki w czasie. Bez tego nie ma wykresów do rozdziału z wynikami.
+2. [x] **Prometheus + Grafana** (2026-11-29): kube-prometheus-stack w namespace `monitoring`
+       (`k8s/monitoring-values.yaml`, scrape co 5 s), `ServiceMonitor`/`PodMonitor` + dashboard
+       „Ticketline — flash crowd” w charcie (`templates/monitoring.yaml`, `dashboards/ticketline.json`).
+       Metryki: własny middleware w `shared/observability.py` (instrumentator 7.1 psuł Core API na
+       FastAPI 0.163), stan kolejki `core_api/queue_metrics.py`, worker `worker/metrics.py` (port 9100,
+       m.in. czas end-to-end 202 → wynik). Lista metryk: `k8s/README.md`. Pierwszy pomiar (6000 rez.):
+       booking 548 RPS, p95 POST 171 ms, 0 × 5xx, XLEN do 4853, 89 rez./s, e2e p95 88 s, worker 1→10,
+       Postgres 1,0 CPU (limit). Brak: metryki samego Postgresa (postgres_exporter — opcjonalnie).
 3. [ ] **Wariant monolitu do porównań:** `backend/monolith/main.py` — routery z `core_api` + synchroniczny
        `POST /api/bookings` wołający `worker.services.book_tickets()` (ta sama logika). Osobny Dockerfile,
        profil `monolith` w compose, osobny release w Helmie. Zasada „Booking API bez Postgresa” nie dotyczy
@@ -207,9 +220,22 @@ i dobrze wygląda na zrzutach” i wraca dopiero po pomiarach. Nie dodajemy rzec
        Generator poza klastrem. Scenariusze z sekcji 8.
 5. [ ] **Testy odporności w K8s:** `kubectl delete pod` (worker, booking-api) w trakcie skoku ruchu,
        bilans `202 = confirmed + rejected`, brak overbookingu.
-6. [ ] **Wąskie gardło „gorący wiersz”:** najpierw zmierzyć wypłaszczenie przepustowości w funkcji
-       liczby workerów (jedno wydarzenie = jeden wiersz `events`), potem jedno usprawnienie z pomiarem
-       przed i po. Preferowane: **paczkowanie w workerze** (jeden `UPDATE` na paczkę rezerwacji tego samego
+6. [~] **Wąskie gardło „gorący wiersz”** — diagnoza zrobiona 2026-11-29 (`scripts/throughput_check.py
+       --events K`, 4000 rezerwacji, wszystkie potwierdzane, KEDA wstrzymana adnotacją
+       `autoscaling.keda.sh/paused-replicas`). Wyniki (k3d, laptop):
+       | Postgres CPU | workery | wydarzenia | rez./s | oczekiwania w `pg_stat_activity` |
+       | 1 rdzeń | 1 | 1 | 105 | Lock:transactionid 32 |
+       | 1 rdzeń | 1 | 4 | 116 | mało blokad |
+       | 1 rdzeń | 4 | 1 | 84 | Lock:transactionid 367, LWLock:LockManager 39 |
+       | 1 rdzeń | 4 | 4 / 16 | 86 / 87 | Lock + CPU; **Postgres = 1000 m (limit)** |
+       | 4 rdzenie | 4 | 1 | 150 | Postgres ~1,7 rdzenia |
+       | 4 rdzenie | 4 | 16 | 308 | Postgres ~1,7 rdzenia |
+       Wnioski: (1) przy limicie 1 CPU **pierwszym sufitem jest CPU Postgresa**; walka o blokady dodatkowo
+       je zjada (4 workery na 1 wydarzeniu wolniej niż 1 worker); (2) po zdjęciu limitu CPU **gorący wiersz
+       jest potwierdzony**: ten sam ruch na 16 wydarzeniach = 2× więcej przy tym samym CPU; (3) do wyjaśnienia
+       (Prometheus): wysoki koszt CPU na rezerwację (~6–11 ms) i kolejny sufit (~300/s, prawdopodobnie
+       4 workery × paczka 10). **Do pomiarów: Postgres nie może mieć limitu 1 CPU** (zmienić `values.yaml`
+       przy ustalaniu budżetu zasobów). Dalej: usprawnienie z pomiarem przed i po. Preferowane: **paczkowanie w workerze** (jeden `UPDATE` na paczkę rezerwacji tego samego
        wydarzenia, z zachowaniem idempotencji). Alternatywa: wstępne odrzucanie „wyprzedane” w Redisie
        (Lua `DECRBY`) — wymaga uzgodnienia, bo zmienia zasadę Booking API.
 7. [ ] **Osobni użytkownicy bazy dla serwisów** (granty w `init.sql`): worker pisze do `bookings`

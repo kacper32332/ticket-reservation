@@ -1,0 +1,115 @@
+{
+  "title": "Ticketline — flash crowd",
+  "uid": "ticketline",
+  "description": "Ruch, kolejka (Redis Streams) i autoskalowanie (HPA/KEDA). Metryki z /metrics serwisów, kube-state-metrics i cAdvisora.",
+  "tags": ["ticketline"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "refresh": "5s",
+  "time": { "from": "now-15m", "to": "now" },
+  "templating": {
+    "list": [
+      { "name": "datasource", "label": "Źródło", "type": "datasource", "query": "prometheus", "current": {} },
+      { "name": "ns", "label": "Namespace", "type": "constant", "query": "ticketline", "hide": 2 }
+    ]
+  },
+  "panels": [
+    { "type": "row", "title": "Ruch (API)", "gridPos": { "x": 0, "y": 0, "w": 24, "h": 1 }, "collapsed": false, "panels": [] },
+    {
+      "type": "timeseries", "title": "Żądania na sekundę", "gridPos": { "x": 0, "y": 1, "w": 8, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "sum by (service, handler) (rate(http_requests_total{namespace=\"$ns\"}[30s]))", "legendFormat": "{{service}} {{handler}}" }
+      ]
+    },
+    {
+      "type": "timeseries", "title": "Czas odpowiedzi p95", "gridPos": { "x": 8, "y": 1, "w": 8, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.95, sum by (le, service, handler) (rate(http_request_duration_seconds_bucket{namespace=\"$ns\"}[30s])))", "legendFormat": "p95 {{service}} {{handler}}" }
+      ]
+    },
+    {
+      "type": "timeseries", "title": "Odsetek błędów 5xx", "gridPos": { "x": 16, "y": 1, "w": 8, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0 }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "sum by (service) (rate(http_requests_total{namespace=\"$ns\", status=\"5xx\"}[30s])) / sum by (service) (rate(http_requests_total{namespace=\"$ns\"}[30s]))", "legendFormat": "{{service}}" }
+      ]
+    },
+
+    { "type": "row", "title": "Kolejka i przetwarzanie", "gridPos": { "x": 0, "y": 9, "w": 24, "h": 1 }, "collapsed": false, "panels": [] },
+    {
+      "type": "timeseries", "title": "Długość kolejki (XLEN) i w trakcie (PEL)", "gridPos": { "x": 0, "y": 10, "w": 8, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0 }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "max(ticket_queue_length{namespace=\"$ns\"})", "legendFormat": "w kolejce (XLEN)" },
+        { "refId": "B", "expr": "max(ticket_queue_pending{namespace=\"$ns\"})", "legendFormat": "w trakcie (PEL)" }
+      ]
+    },
+    {
+      "type": "timeseries", "title": "Przetworzone rezerwacje / s", "gridPos": { "x": 8, "y": 10, "w": 8, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "ops", "min": 0 }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "sum by (status, reason) (rate(ticket_bookings_processed_total{namespace=\"$ns\"}[30s]))", "legendFormat": "{{status}} {{reason}}" },
+        { "refId": "B", "expr": "sum(rate(ticket_bookings_processed_total{namespace=\"$ns\"}[30s]))", "legendFormat": "razem" }
+      ]
+    },
+    {
+      "type": "timeseries", "title": "Czas end-to-end (202 → wynik)", "gridPos": { "x": 16, "y": 10, "w": 8, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "s", "min": 0 }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.50, sum by (le) (rate(ticket_booking_end_to_end_seconds_bucket{namespace=\"$ns\"}[30s])))", "legendFormat": "p50" },
+        { "refId": "B", "expr": "histogram_quantile(0.95, sum by (le) (rate(ticket_booking_end_to_end_seconds_bucket{namespace=\"$ns\"}[30s])))", "legendFormat": "p95" },
+        { "refId": "C", "expr": "histogram_quantile(0.99, sum by (le) (rate(ticket_booking_end_to_end_seconds_bucket{namespace=\"$ns\"}[30s])))", "legendFormat": "p99" }
+      ]
+    },
+    {
+      "type": "timeseries", "title": "Transakcja w bazie (z czekaniem na blokadę)", "gridPos": { "x": 0, "y": 18, "w": 8, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "s", "min": 0 }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.50, sum by (le) (rate(ticket_booking_db_seconds_bucket{namespace=\"$ns\"}[30s])))", "legendFormat": "p50" },
+        { "refId": "B", "expr": "histogram_quantile(0.95, sum by (le) (rate(ticket_booking_db_seconds_bucket{namespace=\"$ns\"}[30s])))", "legendFormat": "p95" }
+      ]
+    },
+    {
+      "type": "stat", "title": "Bilans (od startu podów)", "gridPos": { "x": 8, "y": 18, "w": 16, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value", "graphMode": "none", "textMode": "value_and_name" },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "sum(ticket_bookings_processed_total{namespace=\"$ns\", status=\"confirmed\"})", "legendFormat": "potwierdzone" },
+        { "refId": "B", "expr": "sum(ticket_bookings_processed_total{namespace=\"$ns\", status=\"rejected\"})", "legendFormat": "odrzucone" },
+        { "refId": "C", "expr": "sum(ticket_messages_failed_total{namespace=\"$ns\"}) or vector(0)", "legendFormat": "nieudane próby" },
+        { "refId": "D", "expr": "sum(ticket_messages_reclaimed_total{namespace=\"$ns\"}) or vector(0)", "legendFormat": "przejęte (XAUTOCLAIM)" },
+        { "refId": "E", "expr": "max(ticket_dead_letters{namespace=\"$ns\"})", "legendFormat": "dead letter" }
+      ]
+    },
+
+    { "type": "row", "title": "Skalowanie", "gridPos": { "x": 0, "y": 26, "w": 24, "h": 1 }, "collapsed": false, "panels": [] },
+    {
+      "type": "timeseries", "title": "Liczba podów (gotowe) i decyzja HPA", "gridPos": { "x": 0, "y": 27, "w": 12, "h": 9 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "decimals": 0, "custom": { "lineInterpolation": "stepAfter" } }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "kube_deployment_status_replicas_available{namespace=\"$ns\"}", "legendFormat": "{{deployment}} (gotowe)" },
+        { "refId": "B", "expr": "kube_horizontalpodautoscaler_status_desired_replicas{namespace=\"$ns\"}", "legendFormat": "{{horizontalpodautoscaler}} (docelowo)" }
+      ]
+    },
+    {
+      "type": "timeseries", "title": "CPU kontenerów", "gridPos": { "x": 12, "y": 27, "w": 12, "h": 9 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "custom": { "stacking": { "mode": "normal" }, "fillOpacity": 20 } }, "overrides": [] },
+      "description": "Rdzenie CPU zsumowane po kontenerze (wszystkie repliki). Postgres z limitem 1 rdzenia był sufitem w diagnozie gorącego wiersza.",
+      "targets": [
+        { "refId": "A", "expr": "sum by (container) (rate(container_cpu_usage_seconds_total{namespace=\"$ns\", container!=\"\", container!=\"POD\"}[30s]))", "legendFormat": "{{container}}" }
+      ]
+    }
+  ]
+}
