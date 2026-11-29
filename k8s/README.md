@@ -71,6 +71,22 @@ Test skalowania (6000 rezerwacji, 3000 miejsc). Obserwuj pody w k9s albo przez `
 kubectl -n ticketline exec deploy/core-api -- python scripts/smoke_check.py --requests 6000 --capacity 3000 --parallel 100
 ```
 
+## Pomiar przepustowości zapisu
+
+```powershell
+.\k8s\bench.ps1 -Prefill -Requests 12000
+```
+
+Skrypt najpierw zatrzymuje workery i zapełnia kolejkę, potem uruchamia 1, 2, 4 i 8 workerów i mierzy
+samo opróżnianie, czyli zapis do bazy, bez wpływu tempa generatora i startu podów. Zbiera też szczytowe
+CPU Postgresa i oczekiwania w `pg_stat_activity`. KEDA jest wstrzymana na czas pomiaru i wraca na końcu.
+
+Porównanie trybów zapisu (`worker.bookingMode`):
+
+```powershell
+helm upgrade ticketline k8s/ticketline -n ticketline --reuse-values --set worker.bookingMode=single --set worker.batchSize=10
+```
+
 ## Monitoring (Prometheus + Grafana)
 
 Instalacja kube-prometheus-stack (jednorazowo, odchudzona konfiguracja w `monitoring-values.yaml`):

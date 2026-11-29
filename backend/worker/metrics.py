@@ -18,6 +18,9 @@ BOOKINGS_PROCESSED = Counter(
 BOOKING_DB_SECONDS = Histogram(
     "ticket_booking_db_seconds", "Czas transakcji rezerwacji w PostgreSQL (z czekaniem na blokadę)",
     buckets=_DB_BUCKETS)
+BOOKING_TX_SIZE = Histogram(
+    "ticket_booking_tx_size", "Liczba rezerwacji w jednej transakcji (1 w trybie single)",
+    buckets=(1, 2, 5, 10, 20, 50, 100, 200))
 BOOKING_E2E_SECONDS = Histogram(
     "ticket_booking_end_to_end_seconds",
     "Czas od przyjęcia żądania przez Booking API (202) do zapisania wyniku", buckets=_E2E_BUCKETS)

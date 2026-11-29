@@ -28,6 +28,8 @@ def main():
     p.add_argument("--requests", type=int, default=4000)
     p.add_argument("--parallel", type=int, default=100)
     p.add_argument("--timeout", type=int, default=300, help="maks. czas czekania na opróżnienie kolejki [s]")
+    p.add_argument("--prefill", action="store_true",
+                   help="mierz tylko opróżnianie (workery włączane po zapełnieniu kolejki)")
     a = p.parse_args()
     run = uuid4().hex[:6]
 
@@ -57,22 +59,31 @@ def main():
         statuses = list(pool.map(book, range(a.requests)))
     sent = time.time()
     accepted = statuses.count(202)
+    send_time = sent - start
 
     # Kolejka pusta = wszystkie wiadomości zapisane w bazie i potwierdzone (XACK + XDEL).
-    peak = 0
+    # --prefill: workery są wyłączone na czas wysyłania (k8s/bench.ps1), więc mierzymy samo
+    # opróżnianie - od pierwszego spadku kolejki - bez wpływu tempa generatora i startu podów.
+    peak, drain_start = 0, None
+    if a.prefill:
+        print("   kolejka zapełniona - czekam na workery...", flush=True)
     while time.time() - start < a.timeout:
         depth = call("GET", f"{CORE}/api/metrics")[1].get("queue_depth", -1)
         peak = max(peak, depth)
+        if a.prefill and drain_start is None and 0 <= depth < peak:
+            drain_start = time.time()
         if depth == 0:
             break
         time.sleep(0.25)
     drained = time.time()
+    if a.prefill:
+        start = drain_start or sent
 
     sold = sum(call("GET", f"{CORE}/api/events/{e}")[1]["sold"] for e in event_ids)
     total = drained - start
-    print(f"   przyjęte (202):        {accepted}/{a.requests} w {sent - start:.1f} s "
-          f"({accepted / (sent - start):.0f}/s)")
-    print(f"   kolejka opróżniona po: {total:.1f} s (szczyt kolejki: {peak})")
+    print(f"   przyjęte (202):        {accepted}/{a.requests} w {send_time:.1f} s "
+          f"({accepted / send_time:.0f}/s)")
+    print(f"   {'samo opróżnianie' if a.prefill else 'kolejka opróżniona po'}: {total:.1f} s (szczyt kolejki: {peak})")
     print(f"   zapisane rezerwacje:   {sold} {'OK' if sold == accepted else 'BŁĄD - brakuje!'}")
     print(f"   PRZEPUSTOWOŚĆ ZAPISU:  {sold / total:.0f} rezerwacji/s")
 

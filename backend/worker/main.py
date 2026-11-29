@@ -22,6 +22,7 @@ import os
 import signal
 import socket
 import time
+from collections import defaultdict
 
 from pydantic import ValidationError
 from redis.asyncio import Redis
@@ -41,7 +42,7 @@ from shared.redis_client import (
 from shared.schemas import QueuedBooking
 from worker.metrics import DEAD_LETTERED, MESSAGES_FAILED, MESSAGES_RECLAIMED, start_metrics_server
 from worker.services import BookingResult
-from worker.tasks import process_booking, save_status
+from worker.tasks import process_booking, process_event_batch, save_status
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("worker")
@@ -49,8 +50,11 @@ log = logging.getLogger("worker")
 # Nazwa konsumenta musi być unikalna w grupie i stabilna po restarcie procesu:
 # w kontenerze/podzie hostname = id kontenera / nazwa poda.
 CONSUMER_NAME = os.getenv("WORKER_NAME") or socket.gethostname()
-# Ile wiadomości naraz (= ile równoległych transakcji). Nie więcej niż pula
-# połączeń do bazy (DB_POOL_SIZE + DB_MAX_OVERFLOW), inaczej zadania czekają na pulę.
+# "batch" (domyślnie): paczka rezerwacji jednego wydarzenia = jedna transakcja.
+# "single": jedna transakcja na rezerwację (dawna decyzja nr 1) - zostawione do pomiarów porównawczych.
+BOOKING_MODE = os.getenv("WORKER_BOOKING_MODE", "batch")
+# Ile wiadomości pobierać naraz (XREADGROUP COUNT). W trybie single = liczba równoległych
+# transakcji (nie więcej niż pula połączeń); w trybie batch = maks. rezerwacji w jednej transakcji.
 BATCH_SIZE = int(os.getenv("WORKER_BATCH_SIZE", "10"))
 BLOCK_MS = int(os.getenv("WORKER_BLOCK_MS", "1000"))
 CLAIM_IDLE_MS = int(os.getenv("WORKER_CLAIM_IDLE_MS", "30000"))
@@ -60,17 +64,16 @@ MAX_DELIVERIES = int(os.getenv("WORKER_MAX_DELIVERIES", "5"))
 Message = tuple[str, dict[str, str] | None]
 
 
-async def acknowledge(redis: Redis, message_id: str) -> None:
-    """XACK zdejmuje wiadomość z PEL, XDEL usuwa ją ze strumienia.
+async def acknowledge(redis: Redis, *message_ids: str) -> None:
+    """XACK zdejmuje wiadomości z PEL, XDEL usuwa je ze strumienia (jedno okrążenie do Redisa).
 
     XDEL zamiast MAXLEN przy XADD: usuwamy tylko to, co na pewno zapisano
-    w bazie, więc XLEN = wiadomości czekające + w trakcie przetwarzania.
-    Usuwamy wyłącznie wpisy już dostarczone grupie, więc licznik "lag"
-    (używany przez skaler KEDA redis-streams) pozostaje poprawny.
+    w bazie, więc XLEN = wiadomości czekające + w trakcie przetwarzania - i właśnie
+    po XLEN skaluje KEDA (tryb streamLength; lag psuje się przez "dziury" po XDEL).
     """
     async with redis.pipeline(transaction=True) as pipe:
-        pipe.xack(STREAM_KEY, CONSUMER_GROUP, message_id)
-        pipe.xdel(STREAM_KEY, message_id)
+        pipe.xack(STREAM_KEY, CONSUMER_GROUP, *message_ids)
+        pipe.xdel(STREAM_KEY, *message_ids)
         await pipe.execute()
 
 
@@ -104,16 +107,47 @@ async def handle(redis: Redis, message_id: str, fields: dict[str, str] | None) -
     await acknowledge(redis, message_id)  # dopiero po COMMIT
 
 
+async def handle_event_batch(redis: Redis, event_id: str, items: list[tuple[str, QueuedBooking]]) -> None:
+    await process_event_batch(redis, event_id, [message for _, message in items])
+    await acknowledge(redis, *(message_id for message_id, _ in items))  # dopiero po COMMIT
+
+
 async def process_batch(redis: Redis, messages: list[Message]) -> None:
+    if BOOKING_MODE == "single":
+        results = await asyncio.gather(
+            *(handle(redis, message_id, fields) for message_id, fields in messages),
+            return_exceptions=True,
+        )
+        for (message_id, _), result in zip(messages, results):
+            if isinstance(result, Exception):
+                # Bez XACK: wiadomość zostaje w PEL i wróci przez XAUTOCLAIM.
+                log.error("failed to process %s: %r", message_id, result)
+                MESSAGES_FAILED.inc()
+        return
+
+    # Tryb batch: grupujemy po wydarzeniu (kolejność ze strumienia zachowana w grupie).
+    # Różne wydarzenia = osobne transakcje równolegle; to samo wydarzenie = jedna transakcja.
+    groups: dict[str, list[tuple[str, QueuedBooking]]] = defaultdict(list)
+    for message_id, fields in messages:
+        if not fields:
+            await redis.xack(STREAM_KEY, CONSUMER_GROUP, message_id)  # wpis już usunięty
+            continue
+        try:
+            message = QueuedBooking.model_validate_json(fields.get(STREAM_FIELD, ""))
+        except ValidationError:
+            await dead_letter(redis, message_id, fields, "invalid_message")
+            continue
+        groups[message.event_id].append((message_id, message))
+
     results = await asyncio.gather(
-        *(handle(redis, message_id, fields) for message_id, fields in messages),
+        *(handle_event_batch(redis, event_id, items) for event_id, items in groups.items()),
         return_exceptions=True,
     )
-    for (message_id, _), result in zip(messages, results):
+    for (event_id, items), result in zip(groups.items(), results):
         if isinstance(result, Exception):
-            # Bez XACK: wiadomość zostaje w PEL i wróci przez XAUTOCLAIM.
-            log.error("failed to process %s: %r", message_id, result)
-            MESSAGES_FAILED.inc()
+            # Bez XACK: cała paczka zostaje w PEL i wróci przez XAUTOCLAIM.
+            log.error("failed to process batch event=%s size=%d: %r", event_id, len(items), result)
+            MESSAGES_FAILED.inc(len(items))
 
 
 async def drain_own_pending(redis: Redis) -> None:
@@ -186,7 +220,7 @@ async def run() -> None:
 
     await ensure_consumer_group(redis)
     start_metrics_server()
-    log.info("ticket worker %s online (group=%s, batch=%d)", CONSUMER_NAME, CONSUMER_GROUP, BATCH_SIZE)
+    log.info("ticket worker %s online (group=%s, mode=%s, batch=%d)", CONSUMER_NAME, CONSUMER_GROUP, BOOKING_MODE, BATCH_SIZE)
     next_claim = 0.0
     try:
         await drain_own_pending(redis)

@@ -50,10 +50,15 @@ Podział wg **charakterystyki obciążenia**:
 
 ### Kluczowe decyzje (nie zmieniać bez uzgodnienia)
 
-1. **Rezerwacja miejsc = jeden atomowy `UPDATE`** zamiast `SELECT ... FOR UPDATE`:
-   `UPDATE events SET available = available - :q WHERE id = :id AND available >= :q RETURNING available`.
-   Blokada wiersza trwa minimalnie; `CHECK (available >= 0)` w bazie dodatkowo chroni przed overbookingiem.
-   (Porównanie z `FOR UPDATE` może być osobnym wątkiem w pracy.)
+1. **Rezerwacja miejsc = paczkowanie w workerze** (zmienione za zgodą autora 2026-11-29, tryb
+   `WORKER_BOOKING_MODE=batch`, domyślny): paczka wiadomości z jednego `XREADGROUP` jest grupowana po
+   wydarzeniu; na każde wydarzenie **jedna transakcja**: `SELECT available ... FOR UPDATE` (jedna blokada),
+   odczyt istniejących `request_id`, przydział po kolei, jeden `UPDATE` licznika, jeden zbiorczy
+   `INSERT ... ON CONFLICT DO NOTHING`, `COMMIT`, potem `XACK` całej paczki (`worker/services.py:
+   book_tickets_batch`). `CHECK (available >= 0)` zostaje. Poprzednia decyzja — jeden atomowy
+   `UPDATE ... WHERE available >= :q` na rezerwację — zostaje jako tryb `single` (`book_tickets`), do pomiarów
+   porównawczych i dla monolitu. Uzasadnienie (pomiar, 1 wydarzenie, pełna kolejka): single 117–146 rez./s
+   niezależnie od liczby workerów (blokada wiersza do COMMIT), batch 50: 2400–3000 rez./s.
 2. **Idempotencja:** `bookings.request_id` jest `UNIQUE` (klucz idempotencji, generowany przez klienta
    lub przez Booking API). Worker robi `INSERT ... ON CONFLICT DO NOTHING`; przy duplikacie transakcja jest
    wycofywana (razem ze zmniejszeniem licznika) i zwracany jest wynik z pierwszego przetworzenia.
@@ -168,7 +173,10 @@ docker compose down -v            # reset bazy (init.sql wykonuje się tylko na 
   (także 6000 żądań / 3000 miejsc). **KEDA 2.21.1** zainstalowana w namespace `keda` (`k8s/README.md`).
   **Grafana:** `kubectl -n monitoring port-forward svc/monitoring-grafana 3000:80` → http://localhost:3000
   (`admin`/`admin`, dashboard „Ticketline — flash crowd”).
-  Pomiar przepustowości zapisu: `kubectl -n ticketline exec deploy/core-api -- python scripts/throughput_check.py --events 4`.
+  Pomiar przepustowości zapisu: `kubectl -n ticketline exec deploy/core-api -- python scripts/throughput_check.py --events 4`;
+  seria dla 1/2/4/8 workerów: `.\k8s\bench.ps1 -Prefill` (wstrzymuje i przywraca KEDA; `-Requests`, `-Events`).
+  Smoke w klastrze: 25/25 OK z `--stream-tests` (doszły: 5 × ten sam `request_id` naraz = 1 rezerwacja,
+  3 × 2 bilety przy 5 miejscach = 2 potwierdzone + 1 odrzucona).
   Health: `/health` = readiness (503 bez bazy/Redisa), `/health/live` = liveness (nie sprawdza zależności).
 - Hot reload: backend przez bind mount `./backend:/app` + `--reload`; frontend przez bind mount
   + `VITE_USE_POLLING=true` (Docker na Windowsie nie przekazuje zdarzeń plików).
@@ -220,7 +228,7 @@ i dobrze wygląda na zrzutach” i wraca dopiero po pomiarach. Nie dodajemy rzec
        Generator poza klastrem. Scenariusze z sekcji 8.
 5. [ ] **Testy odporności w K8s:** `kubectl delete pod` (worker, booking-api) w trakcie skoku ruchu,
        bilans `202 = confirmed + rejected`, brak overbookingu.
-6. [~] **Wąskie gardło „gorący wiersz”** — diagnoza zrobiona 2026-11-29 (`scripts/throughput_check.py
+6. [x] **Wąskie gardło „gorący wiersz”** — diagnoza zrobiona 2026-11-29 (`scripts/throughput_check.py
        --events K`, 4000 rezerwacji, wszystkie potwierdzane, KEDA wstrzymana adnotacją
        `autoscaling.keda.sh/paused-replicas`). Wyniki (k3d, laptop):
        | Postgres CPU | workery | wydarzenia | rez./s | oczekiwania w `pg_stat_activity` |
@@ -234,10 +242,19 @@ i dobrze wygląda na zrzutach” i wraca dopiero po pomiarach. Nie dodajemy rzec
        je zjada (4 workery na 1 wydarzeniu wolniej niż 1 worker); (2) po zdjęciu limitu CPU **gorący wiersz
        jest potwierdzony**: ten sam ruch na 16 wydarzeniach = 2× więcej przy tym samym CPU; (3) do wyjaśnienia
        (Prometheus): wysoki koszt CPU na rezerwację (~6–11 ms) i kolejny sufit (~300/s, prawdopodobnie
-       4 workery × paczka 10). **Do pomiarów: Postgres nie może mieć limitu 1 CPU** (zmienić `values.yaml`
-       przy ustalaniu budżetu zasobów). Dalej: usprawnienie z pomiarem przed i po. Preferowane: **paczkowanie w workerze** (jeden `UPDATE` na paczkę rezerwacji tego samego
-       wydarzenia, z zachowaniem idempotencji). Alternatywa: wstępne odrzucanie „wyprzedane” w Redisie
-       (Lua `DECRBY`) — wymaga uzgodnienia, bo zmienia zasadę Booking API.
+       4 workery × paczka 10). Postgres ma teraz limit **2 CPU** (`values.yaml`).
+       **Paczkowanie zrobione (2026-11-29)** — pomiar `.\k8s\bench.ps1 -Prefill` (najpierw 0 workerów
+       i pełna kolejka, potem N workerów; mierzone samo opróżnianie), 1 wydarzenie, Postgres 2 CPU:
+       | tryb | paczka | rez. | 1 worker | 2 | 4 | 8 | CPU Postgresa |
+       | single | 10 | 4000 | 117 | 146 | 137 | 121 | 1,1–1,7 rdzenia, Lock:transactionid do 296 |
+       | batch | 10 | 12000 | 831 | 1274 | 1325 | 1107 | ≤ 0,3 rdzenia |
+       | batch | 50 | 12000 | 2395 | 3017 | 2779 | 2716 | ≤ 0,2 rdzenia |
+       Wnioski: ~20× więcej przy tym samym sprzęcie; koszt CPU na rezerwację spadł wielokrotnie (walka
+       o blokady zjadała CPU); przy 1 wydarzeniu dokładanie workerów nadal nie skaluje (jeden wiersz =
+       transakcje po kolei), ale sufit jest teraz ponad tempem generatora (~430/s z jednego poda) —
+       w normalnym teście kolejka prawie nie rośnie. **Do przemyślenia:** KEDA (`targetStreamLength: 50`)
+       nadal dokłada do 10 podów, choć 1 worker opróżnia ~2,4 tys./s — próg skalowania do ustalenia
+       przy pomiarach. Nie zrobione: wstępne odrzucanie „wyprzedane” w Redisie (Lua `DECRBY`).
 7. [ ] **Osobni użytkownicy bazy dla serwisów** (granty w `init.sql`): worker pisze do `bookings`
        i zmienia `events.available`, Core API czyta oraz zarządza `events` i `users`. Odpowiedź na zarzut
        „rozproszonego monolitu” przy wzorcu Shared Database.

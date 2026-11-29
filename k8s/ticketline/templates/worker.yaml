@@ -34,6 +34,8 @@ spec:
             {{- include "ticketline.redisEnv" . | nindent 12 }}
             - name: WORKER_BATCH_SIZE
               value: {{ $c.batchSize | quote }}
+            - name: WORKER_BOOKING_MODE
+              value: {{ $c.bookingMode | quote }}
           # Bez probe'ów HTTP (worker nie ma serwera). Pad procesu = restart kontenera,
           # a nieprzetworzone wiadomości przejmie XAUTOCLAIM.
           resources: {{- toYaml $c.resources | nindent 12 }}

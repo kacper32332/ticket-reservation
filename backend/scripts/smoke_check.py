@@ -186,6 +186,32 @@ def main():
     status, mine = call("GET", f"{CORE}/api/users/me/bookings", token=user_token)
     results.append(check("GET /api/users/me/bookings", status == 200 and len(mine) == 1, f"({len(mine or [])} szt.)"))
 
+    print("== 5b. Duplikaty naraz i rezerwacje po kilka biletów (przydział w paczce)")
+    def make_event(suffix, capacity):
+        eid = f"evt-{run}-{suffix}"
+        call("POST", f"{CORE}/api/events", {**new_event, "id": eid, "capacity": capacity}, token=admin_token)
+        return eid
+    dup_event = make_event("dup", 10)
+    dup_body = {"event_id": dup_event, "quantity": 1, "email": user_email, "request_id": f"{run}-burst"}
+    with ThreadPoolExecutor(5) as pool:
+        list(pool.map(lambda _: call("POST", f"{BOOKING}/api/ticket-requests", dup_body), range(5)))
+    burst = wait_for_status(dup_body["request_id"])
+    time.sleep(0.5)  # ostatnie duplikaty mogą być jeszcze w kolejce
+    _, dup_ev = call("GET", f"{CORE}/api/events/{dup_event}")
+    results.append(check("5 × ten sam request_id = 1 rezerwacja", burst["status"] == "confirmed" and dup_ev["sold"] == 1,
+                         f"(sold={dup_ev['sold']}, status={burst})"))
+    multi_event = make_event("multi", 5)
+    multi_ids = [f"{run}-multi-{i}" for i in range(3)]
+    for rid in multi_ids:
+        call("POST", f"{BOOKING}/api/ticket-requests",
+             {"event_id": multi_event, "quantity": 2, "email": user_email, "request_id": rid})
+    multi = [wait_for_status(rid) for rid in multi_ids]
+    _, multi_ev = call("GET", f"{CORE}/api/events/{multi_event}")
+    statuses = sorted(m["status"] for m in multi)
+    results.append(check("3 × 2 bilety przy 5 miejscach: 2 potwierdzone, 1 odrzucona",
+                         statuses == ["confirmed", "confirmed", "rejected"] and multi_ev["available"] == 1,
+                         f"({statuses}, available={multi_ev['available']})"))
+
     print(f"== 6. Flash crowd: {a.requests} żądań, {a.parallel} równolegle")
     def book(i):
         rid = f"{run}-{i}"

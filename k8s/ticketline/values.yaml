@@ -32,9 +32,12 @@ postgres:
   # Zawartość db/init.sql - przekazywana przy instalacji: --set-file postgres.initSql=db/init.sql
   # (init.sql zostaje jedynym źródłem schematu; Helm nie czyta plików spoza katalogu charta).
   initSql: ""
+  # Limit 1 CPU był sztucznym sufitem (diagnoza 2026-11-29: Postgres = 1000 m przy ~85 rez./s),
+  # przez który mierzyliśmy własną konfigurację zamiast architektury. 2 rdzenie odsłaniają
+  # gorący wiersz, a laptop to jeszcze udźwignie. Docelowy budżet: przy pomiarach końcowych.
   resources:
-    requests: { cpu: 250m, memory: 256Mi }
-    limits: { cpu: "1", memory: 512Mi }
+    requests: { cpu: 500m, memory: 256Mi }
+    limits: { cpu: "2", memory: 1Gi }
 
 redis:
   image: redis:7-alpine
@@ -70,7 +73,12 @@ bookingApi:
 
 worker:
   replicas: 1 # używane, gdy KEDA wyłączona albo niezainstalowana
-  batchSize: 10 # <= db.poolSize + db.maxOverflow
+  # batch (domyślnie): paczka rezerwacji jednego wydarzenia = jedna transakcja (jedna blokada,
+  # jeden COMMIT). single: transakcja na rezerwację - do pomiarów porównawczych (sekcja 7 pkt 6).
+  bookingMode: batch
+  # batch: maks. rezerwacji w jednej transakcji (wiadomości na XREADGROUP).
+  # single: liczba równoległych transakcji - wtedy <= db.poolSize + db.maxOverflow.
+  batchSize: 50 # zmierzone: paczka 10 ~1,2 tys., paczka 50 ~2,4-3 tys. rez./s (1 wydarzenie)
   # Czas na dokończenie paczki po SIGTERM (scale-down KEDA, rolling update).
   terminationGracePeriodSeconds: 30
   autoscaling:
