@@ -1,3 +1,5 @@
+{{- /* Tylko architektura mikroserwisowa (scenariusze B, C); monolit nie ma kolejki ani Redisa. */ -}}
+{{- if eq .Values.architecture "microservices" }}
 # Booking API: producent (XADD do Redis Streams) - celowo BEZ zmiennych bazy danych.
 {{- $c := .Values.bookingApi }}
 apiVersion: v1
@@ -80,4 +82,5 @@ spec:
           periodSeconds: 15
     scaleDown:
       stabilizationWindowSeconds: 120
+{{- end }}
 {{- end }}

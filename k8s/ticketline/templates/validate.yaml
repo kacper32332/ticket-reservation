@@ -5,8 +5,16 @@ To zabezpieczenie decyzji nr 7 z CLAUDE.md - lepiej błąd przy wdrożeniu niż
 "too many clients" w środku testu obciążeniowego.
 */ -}}
 {{- $perPod := add .Values.db.poolSize .Values.db.maxOverflow -}}
+{{- if not (has .Values.architecture (list "microservices" "monolith")) -}}
+{{- fail (printf "architecture musi być microservices albo monolith (jest: %s)" .Values.architecture) -}}
+{{- end -}}
 {{- $core := ternary .Values.coreApi.autoscaling.maxReplicas .Values.coreApi.replicas .Values.coreApi.autoscaling.enabled -}}
 {{- $worker := ternary .Values.worker.autoscaling.maxReplicas .Values.worker.replicas .Values.worker.autoscaling.enabled -}}
+{{- if eq .Values.architecture "monolith" -}}
+{{- /* Monolit: jedyny klient bazy; liczymy go w miejscu "core", worker = 0. */ -}}
+{{- $core = ternary .Values.monolith.autoscaling.maxReplicas .Values.monolith.replicas .Values.monolith.autoscaling.enabled -}}
+{{- $worker = 0 -}}
+{{- end -}}
 {{- $needed := add (mul (add $core $worker) $perPod) 10 -}}
 {{- if gt (int $needed) (int .Values.postgres.maxConnections) -}}
 {{- fail (printf "Za mało połączeń do PostgreSQL: potrzeba %d (core %d + worker %d podów × %d + 10 zapasu), max_connections = %d. Zmniejsz maxReplicas / pulę albo zwiększ postgres.maxConnections." (int $needed) (int $core) (int $worker) (int $perPod) (int .Values.postgres.maxConnections)) -}}

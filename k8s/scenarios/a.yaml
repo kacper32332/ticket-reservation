@@ -1,0 +1,10 @@
+# Scenariusz A: monolit, zapis synchroniczny, stała liczba replik (punkt odniesienia).
+# Budżet: 8 podów × 0,5 CPU = 4 rdzenie (k8s/scenarios/_budzet.md).
+architecture: monolith
+monolith:
+  replicas: 8
+  autoscaling:
+    enabled: false
+  resources:
+    requests: { cpu: 250m, memory: 192Mi }
+    limits: { cpu: 500m, memory: 384Mi }

@@ -83,6 +83,23 @@ services:
       redis:
         condition: service_healthy
 
+  # Monolit do porównań (scenariusze A/A+): startuje tylko z profilem, obok mikroserwisów.
+  # docker compose --profile monolith up -d monolith   ->  http://localhost:8002/docs
+  monolith:
+    profiles: ["monolith"]
+    build:
+      context: ./backend
+      dockerfile: monolith/Dockerfile
+    ports:
+      - "8002:8000"
+    environment: *backend-env
+    volumes:
+      - ./backend:/app
+    command: uvicorn monolith.main:app --host 0.0.0.0 --port 8000 --reload
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   frontend:
     build:
       context: .

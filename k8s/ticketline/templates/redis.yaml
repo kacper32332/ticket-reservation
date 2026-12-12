@@ -1,3 +1,5 @@
+{{- /* Tylko architektura mikroserwisowa (scenariusze B, C); monolit nie ma kolejki ani Redisa. */ -}}
+{{- if eq .Values.architecture "microservices" }}
 # Redis: kolejka (Redis Streams) i statusy rezerwacji. Pojedyncza instancja z AOF na PVC.
 apiVersion: v1
 kind: Service
@@ -55,3 +57,4 @@ spec:
         resources:
           requests:
             storage: {{ .Values.redis.storage }}
+{{- end }}

@@ -29,6 +29,8 @@ class _Duplicate(Exception):
 class BookingResult:
     status: str  # "confirmed" | "rejected"
     reason: Optional[str] = None
+    # Wolne miejsca po transakcji (None = nieznane). 0 => worker ustawia flagę „wyprzedane”.
+    available: Optional[int] = None
 
 
 async def book_tickets(message: QueuedBooking) -> BookingResult:
@@ -52,12 +54,13 @@ async def book_tickets(message: QueuedBooking) -> BookingResult:
             )
 
             if remaining is None:
-                if await session.get(Event, message.event_id) is None:
+                event = await session.get(Event, message.event_id)
+                if event is None:
                     # Nie ma czego zapisać w bookings (klucz obcy) - tylko status w Redisie.
                     return BookingResult("rejected", "event_not_found")
-                status, reason = "rejected", "sold_out"
+                status, reason, left = "rejected", "sold_out", event.available
             else:
-                status, reason = "confirmed", None
+                status, reason, left = "confirmed", None, remaining
 
             inserted_id = await session.scalar(
                 insert(Booking)
@@ -72,7 +75,7 @@ async def book_tickets(message: QueuedBooking) -> BookingResult:
                 .returning(Booking.id)
             )
             if inserted_id is not None:
-                return BookingResult(status, reason)  # wyjście z bloku = COMMIT
+                return BookingResult(status, reason, left)  # wyjście z bloku = COMMIT
             raise _Duplicate  # wyjście wyjątkiem = ROLLBACK
     except _Duplicate:
         pass
@@ -165,4 +168,6 @@ async def _book_batch_once(event_id: str, messages: list[QueuedBooking]) -> list
             )).all()
             if len(inserted) != len(rows):
                 raise _RequestIdConflict  # wyjście wyjątkiem = ROLLBACK całej paczki
+        for result in results:
+            result.available = remaining
         return results  # wyjście z bloku = COMMIT

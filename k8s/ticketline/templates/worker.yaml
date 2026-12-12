@@ -1,3 +1,5 @@
+{{- /* Tylko architektura mikroserwisowa (scenariusze B, C); monolit nie ma kolejki ani Redisa. */ -}}
+{{- if eq .Values.architecture "microservices" }}
 # Worker: konsument Redis Streams, skalowany przez KEDA po długości kolejki (lag consumer group).
 {{- $c := .Values.worker }}
 {{- $keda := and $c.autoscaling.enabled (.Capabilities.APIVersions.Has "keda.sh/v1alpha1") }}
@@ -80,4 +82,5 @@ spec:
         # (zmierzone: lag nil przy XLEN = 1800, KEDA skalowała tylko do 2 podów).
         # Przy XACK + XDEL po zapisie XLEN = czekające + w trakcie przetwarzania - dokładnie zaległość.
         streamLength: {{ $c.autoscaling.targetStreamLength | quote }}
+{{- end }}
 {{- end }}

@@ -1,13 +1,18 @@
 """Przeglądanie oferty i dodawanie wydarzeń."""
 
-from fastapi import APIRouter, Depends, HTTPException, status
+import logging
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_api.dependencies import AdminUser
 from shared.database import get_session
 from shared.models import Event
+from shared.redis_client import sold_out_key
 from shared.schemas import EventCreate, EventOut
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/events", tags=["events"])
 
@@ -54,6 +59,7 @@ async def get_event(event_id: str, session: AsyncSession = Depends(get_session))
 @router.post("", response_model=EventOut, status_code=status.HTTP_201_CREATED)
 async def create_event(
     payload: EventCreate,
+    request: Request,
     _admin: AdminUser,  # 401 bez tokenu, 403 dla zwykłego użytkownika
     session: AsyncSession = Depends(get_session),
 ):
@@ -63,4 +69,14 @@ async def create_event(
     session.add(event)
     await session.commit()
     await session.refresh(event)
+    # Nowe wydarzenie ma wolne miejsca: kasujemy ewentualną flagę „wyprzedane” po wydarzeniu
+    # o tym samym id (np. po resecie bazy przy zachowanym Redisie). Błąd Redisa nie blokuje
+    # dodania wydarzenia - flaga i tak ma TTL.
+    # Monolit (scenariusze A/A+) nie ma Redisa ani flagi - app.state.redis jest wtedy None.
+    redis = getattr(request.app.state, "redis", None)
+    if redis is not None:
+        try:
+            await redis.delete(sold_out_key(event.id))
+        except Exception:
+            log.warning("could not clear sold-out flag for %s", event.id)
     return to_out(event)

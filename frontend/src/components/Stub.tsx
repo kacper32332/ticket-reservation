@@ -1,14 +1,14 @@
 // Kwit rezerwacji - powierzchnia sygnaturowa. Wszystkie stany są wyrenderowane
 // w jednej komórce siatki i przenikają się w CSS (wejście i wyjście w 240 ms),
 // więc wysokość kwitu nie skacze przy zmianie stanu.
-import { ticketsWord } from "../lib/format";
+import { formatNumber, ticketsWord } from "../lib/format";
 
 export type StubPhase = "queued" | "confirmed" | "rejected" | "expired";
 
 const REJECT_COPY: Record<string, { title: string; text: string }> = {
 	sold_out: {
 		title: "Wyprzedane",
-		text: "Miejsca skończyły się, zanim przyszła Twoja kolej. Nic nie zostało zarezerwowane.",
+		text: "Wolnych miejsc już nie ma. Nic nie zostało zarezerwowane.",
 	},
 	event_not_found: {
 		title: "Nie znaleziono wydarzenia",
@@ -33,9 +33,11 @@ type Props = {
 	reason: string | null;
 	/** brak połączenia podczas odpytywania o status */
 	offline: boolean;
+	/** przybliżone miejsce w kolejce w chwili wysłania (długość kolejki po dodaniu) */
+	position?: number;
 };
 
-export function Stub({ eventName, quantity, requestId, phase, reason, offline }: Props) {
+export function Stub({ eventName, quantity, requestId, phase, reason, offline, position }: Props) {
 	const reject = (reason && REJECT_COPY[reason]) || FALLBACK_REJECT;
 	const state = (name: StubPhase) => ({
 		className: `stub__state stub__state--${name}${phase === name ? " is-active" : ""}`,
@@ -61,7 +63,9 @@ export function Stub({ eventName, quantity, requestId, phase, reason, offline }:
 					<p className="small muted">
 						{offline
 							? "Chwilowo nie mamy połączenia z serwerem. Zgłoszenie jest już w kolejce, sprawdzamy dalej."
-							: "Zgłoszenie przyjęte. Wynik pojawi się tutaj, zwykle w ciągu kilku sekund."}
+							: position && position > 1
+								? `Zgłoszenie przyjęte. Przed Tobą było ok. ${formatNumber(position - 1)} zgłoszeń. Wynik pojawi się tutaj.`
+								: "Zgłoszenie przyjęte. Wynik pojawi się tutaj, zwykle w ciągu kilku sekund."}
 					</p>
 				</div>
 				<div {...state("confirmed")}>

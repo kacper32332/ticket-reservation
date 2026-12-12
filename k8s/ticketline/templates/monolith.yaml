@@ -1,0 +1,95 @@
+{{- /* Monolit do porównań (scenariusze A, A+): jeden Deployment, rezerwacja synchroniczna, bez Redisa. */ -}}
+{{- if eq .Values.architecture "monolith" }}
+{{- $c := .Values.monolith }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: monolith
+  labels:
+    {{- include "ticketline.labels" . | nindent 4 }}
+    {{- include "ticketline.selector" (dict "component" "monolith") | nindent 4 }}
+spec:
+  selector: {{- include "ticketline.selector" (dict "component" "monolith") | nindent 4 }}
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: monolith
+  labels:
+    {{- include "ticketline.labels" . | nindent 4 }}
+    {{- include "ticketline.selector" (dict "component" "monolith") | nindent 4 }}
+spec:
+  {{- if not $c.autoscaling.enabled }}
+  replicas: {{ $c.replicas }}
+  {{- end }}
+  selector:
+    matchLabels: {{- include "ticketline.selector" (dict "component" "monolith") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "ticketline.selector" (dict "component" "monolith") | nindent 8 }}
+    spec:
+      initContainers:
+        {{- include "ticketline.waitForPostgres" . | nindent 8 }}
+      containers:
+        - name: monolith
+          image: {{ include "ticketline.image" (dict "root" . "name" "monolith") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            {{- include "ticketline.dbEnv" . | nindent 12 }}
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef: { name: ticketline-secrets, key: jwt-secret }
+            - name: ADMIN_EMAIL
+              valueFrom:
+                secretKeyRef: { name: ticketline-secrets, key: admin-email }
+            - name: ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: ticketline-secrets, key: admin-password }
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /health/live, port: http }
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources: {{- toYaml $c.resources | nindent 12 }}
+{{- if $c.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: monolith
+  labels: {{- include "ticketline.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: monolith
+  minReplicas: {{ $c.autoscaling.minReplicas }}
+  maxReplicas: {{ $c.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $c.autoscaling.targetCPU }}
+  behavior:
+    # Te same reguły co Booking API w scenariuszu C - porównujemy architekturę, nie strojenie HPA.
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 15
+    scaleDown:
+      stabilizationWindowSeconds: 120
+{{- end }}
+{{- end }}

@@ -3,7 +3,8 @@ Konfiguracja scrapowania dla Prometheus Operatora (kube-prometheus-stack, k8s/mo
 Renderowane tylko, gdy w klastrze są CRD monitoring.coreos.com - bez monitoringu chart nadal działa.
 */ -}}
 {{- if and .Values.monitoring.enabled (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1") }}
-{{- range $svc := list "core-api" "booking-api" }}
+{{- $services := ternary (list "monolith") (list "core-api" "booking-api") (eq .Values.architecture "monolith") }}
+{{- range $svc := $services }}
 ---
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
@@ -18,6 +19,7 @@ spec:
       path: /metrics
       interval: {{ $.Values.monitoring.scrapeInterval }}
 {{- end }}
+{{- if eq .Values.architecture "microservices" }}
 ---
 # Worker nie ma Service (nie przyjmuje ruchu), więc PodMonitor zamiast ServiceMonitor.
 apiVersion: monitoring.coreos.com/v1
@@ -32,6 +34,7 @@ spec:
     - port: metrics
       path: /metrics
       interval: {{ .Values.monitoring.scrapeInterval }}
+{{- end }}
 {{- end }}
 {{- if .Values.monitoring.enabled }}
 ---

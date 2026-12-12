@@ -1,9 +1,14 @@
-# Domyślne wartości = lokalny klaster k3d, scenariusz C (kolejka + autoskalowanie).
-# Scenariusz B (stała liczba podów): -f k8s/ticketline/values-static.yaml
+# Domyślne wartości = lokalny klaster k3d, mikroserwisy z autoskalowaniem (do developmentu).
+# Scenariusze badania (A, A+, B, C) z równym budżetem zasobów: k8s/scenarios/*.yaml,
+# wdrożenie: .\k8s\deploy.ps1 -Scenario C
 #
 # Budżet połączeń do PostgreSQL (sprawdzany przy renderowaniu, patrz templates/validate.yaml):
 #   (coreApi.maxReplicas + worker.maxReplicas) × (db.poolSize + db.maxOverflow) + zapas
 #   musi być < postgres.maxConnections. Booking API nie łączy się z bazą.
+
+# microservices = Core API + Booking API + worker + Redis (scenariusze B, C)
+# monolith      = jeden Deployment "monolith", rezerwacja synchroniczna, bez Redisa (A, A+)
+architecture: microservices
 
 image:
   # Obrazy budowane lokalnie i wgrywane do k3d (k8s/deploy.ps1) - bez registry.
@@ -104,3 +109,16 @@ monitoring:
   # ServiceMonitor/PodMonitor (tylko gdy w klastrze jest kube-prometheus-stack) + dashboard Grafany.
   enabled: true
   scrapeInterval: 5s
+
+# Monolit (architecture: monolith): routery Core API + synchroniczny POST /api/ticket-requests
+# (backend/monolith). Ta sama logika rezerwacji co worker w trybie single.
+monolith:
+  replicas: 1
+  autoscaling:
+    enabled: true
+    minReplicas: 1
+    maxReplicas: 5
+    targetCPU: 60
+  resources:
+    requests: { cpu: 200m, memory: 192Mi }
+    limits: { cpu: "1", memory: 384Mi }

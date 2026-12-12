@@ -1,3 +1,5 @@
+{{- /* Tylko architektura mikroserwisowa (scenariusze B, C); monolit nie ma kolejki ani Redisa. */ -}}
+{{- if eq .Values.architecture "microservices" }}
 # Core API: odczyt i zarządzanie (PostgreSQL), skalowane po CPU (HPA).
 {{- $c := .Values.coreApi }}
 apiVersion: v1
@@ -82,4 +84,5 @@ spec:
         target:
           type: Utilization
           averageUtilization: {{ $c.autoscaling.targetCPU }}
+{{- end }}
 {{- end }}

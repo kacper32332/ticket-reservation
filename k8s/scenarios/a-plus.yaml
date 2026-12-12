@@ -1,0 +1,12 @@
+# Scenariusz A+: monolit, zapis synchroniczny, HPA po CPU (zysk z samego autoskalowania).
+# Budżet: 3-8 podów × 0,5 CPU (to samo minimum i maksimum co scenariusz C).
+architecture: monolith
+monolith:
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 8
+    targetCPU: 60
+  resources:
+    requests: { cpu: 250m, memory: 192Mi }
+    limits: { cpu: 500m, memory: 384Mi }

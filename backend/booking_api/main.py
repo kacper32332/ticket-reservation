@@ -51,11 +51,19 @@ async def health(request: Request):
 
 @app.post("/api/ticket-requests", status_code=202)
 async def request_ticket(ticket: TicketRequest, request: Request):
+    """202 = przyjęte do kolejki (wynik przez GET .../{request_id}).
+    200 = wynik od razu: wydarzenie wyprzedane (flaga w Redisie) albo powtórka zgłoszenia,
+    które już ma wynik. 200 zamiast 409, bo to poprawna odpowiedź biznesowa, a nie błąd -
+    generator obciążenia i metryki nie liczą jej jako awarii."""
     try:
-        request_id, position = await enqueue_booking(request.app.state.redis, ticket)
+        result = await enqueue_booking(request.app.state.redis, ticket)
     except Exception as error:
         raise HTTPException(status_code=503, detail="Ticket queue is unavailable") from error
-    return {"request_id": request_id, "status": "queued", "position": position}
+    body = {"request_id": result.request_id, "status": result.status,
+            "reason": result.reason, "position": result.position}
+    if result.status == "queued":
+        return body
+    return JSONResponse(status_code=200, content=body)
 
 
 @app.get("/api/ticket-requests/{request_id}", response_model=TicketRequestStatus)

@@ -1,12 +1,14 @@
 {
   "title": "Ticketline — flash crowd",
   "uid": "ticketline",
-  "description": "Ruch, kolejka (Redis Streams) i autoskalowanie (HPA/KEDA). Metryki z /metrics serwisów, kube-state-metrics i cAdvisora.",
+  "description": "Ruch, kolejka (Redis Streams) i autoskalowanie (HPA/KEDA). Układ pod prezentację: 2 panele w rzędzie, grube linie, legenda z wartościami Max/Ostatnia. Najlepiej oglądać w trybie kiosk (?kiosk) z powiększeniem przeglądarki 125-150%.",
   "tags": ["ticketline"],
   "timezone": "browser",
   "schemaVersion": 39,
   "refresh": "5s",
   "time": { "from": "now-15m", "to": "now" },
+  "graphTooltip": 1,
+  "fiscalYearStartMonth": 0,
   "templating": {
     "list": [
       { "name": "datasource", "label": "Źródło", "type": "datasource", "query": "prometheus", "current": {} },
@@ -14,101 +16,231 @@
     ]
   },
   "panels": [
-    { "type": "row", "title": "Ruch (API)", "gridPos": { "x": 0, "y": 0, "w": 24, "h": 1 }, "collapsed": false, "panels": [] },
     {
-      "type": "timeseries", "title": "Żądania na sekundę", "gridPos": { "x": 0, "y": 1, "w": 8, "h": 8 },
+      "type": "stat", "title": "Bilans rezerwacji (od startu podów)", "gridPos": { "x": 0, "y": 0, "w": 24, "h": 6 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "colorMode": "background", "graphMode": "none", "textMode": "value_and_name",
+        "justifyMode": "center", "orientation": "vertical", "wideLayout": true,
+        "text": { "titleSize": 22, "valueSize": 54 }
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "none", "decimals": 0, "color": { "mode": "fixed", "fixedColor": "#5f6b7a" } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "potwierdzone" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } }] },
+          { "matcher": { "id": "byName", "options": "odrzucone (brak miejsc)" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } }] },
+          { "matcher": { "id": "byName", "options": "odrzucone od razu" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "blue" } }] },
+          { "matcher": { "id": "byName", "options": "przejęte po awarii" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "purple" } }] },
+          { "matcher": { "id": "byName", "options": "dead letter" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }] }
+        ]
+      },
       "targets": [
-        { "refId": "A", "expr": "sum by (service, handler) (rate(http_requests_total{namespace=\"$ns\"}[30s]))", "legendFormat": "{{service}} {{handler}}" }
-      ]
-    },
-    {
-      "type": "timeseries", "title": "Czas odpowiedzi p95", "gridPos": { "x": 8, "y": 1, "w": 8, "h": 8 },
-      "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
-      "targets": [
-        { "refId": "A", "expr": "histogram_quantile(0.95, sum by (le, service, handler) (rate(http_request_duration_seconds_bucket{namespace=\"$ns\"}[30s])))", "legendFormat": "p95 {{service}} {{handler}}" }
-      ]
-    },
-    {
-      "type": "timeseries", "title": "Odsetek błędów 5xx", "gridPos": { "x": 16, "y": 1, "w": 8, "h": 8 },
-      "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "fieldConfig": { "defaults": { "unit": "percentunit", "min": 0 }, "overrides": [] },
-      "targets": [
-        { "refId": "A", "expr": "sum by (service) (rate(http_requests_total{namespace=\"$ns\", status=\"5xx\"}[30s])) / sum by (service) (rate(http_requests_total{namespace=\"$ns\"}[30s]))", "legendFormat": "{{service}}" }
-      ]
-    },
-
-    { "type": "row", "title": "Kolejka i przetwarzanie", "gridPos": { "x": 0, "y": 9, "w": 24, "h": 1 }, "collapsed": false, "panels": [] },
-    {
-      "type": "timeseries", "title": "Długość kolejki (XLEN) i w trakcie (PEL)", "gridPos": { "x": 0, "y": 10, "w": 8, "h": 8 },
-      "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "fieldConfig": { "defaults": { "unit": "short", "min": 0 }, "overrides": [] },
-      "targets": [
-        { "refId": "A", "expr": "max(ticket_queue_length{namespace=\"$ns\"})", "legendFormat": "w kolejce (XLEN)" },
-        { "refId": "B", "expr": "max(ticket_queue_pending{namespace=\"$ns\"})", "legendFormat": "w trakcie (PEL)" }
-      ]
-    },
-    {
-      "type": "timeseries", "title": "Przetworzone rezerwacje / s", "gridPos": { "x": 8, "y": 10, "w": 8, "h": 8 },
-      "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "fieldConfig": { "defaults": { "unit": "ops", "min": 0 }, "overrides": [] },
-      "targets": [
-        { "refId": "A", "expr": "sum by (status, reason) (rate(ticket_bookings_processed_total{namespace=\"$ns\"}[30s]))", "legendFormat": "{{status}} {{reason}}" },
-        { "refId": "B", "expr": "sum(rate(ticket_bookings_processed_total{namespace=\"$ns\"}[30s]))", "legendFormat": "razem" }
-      ]
-    },
-    {
-      "type": "timeseries", "title": "Czas end-to-end (202 → wynik)", "gridPos": { "x": 16, "y": 10, "w": 8, "h": 8 },
-      "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "fieldConfig": { "defaults": { "unit": "s", "min": 0 }, "overrides": [] },
-      "targets": [
-        { "refId": "A", "expr": "histogram_quantile(0.50, sum by (le) (rate(ticket_booking_end_to_end_seconds_bucket{namespace=\"$ns\"}[30s])))", "legendFormat": "p50" },
-        { "refId": "B", "expr": "histogram_quantile(0.95, sum by (le) (rate(ticket_booking_end_to_end_seconds_bucket{namespace=\"$ns\"}[30s])))", "legendFormat": "p95" },
-        { "refId": "C", "expr": "histogram_quantile(0.99, sum by (le) (rate(ticket_booking_end_to_end_seconds_bucket{namespace=\"$ns\"}[30s])))", "legendFormat": "p99" }
-      ]
-    },
-    {
-      "type": "timeseries", "title": "Transakcja w bazie (z czekaniem na blokadę)", "gridPos": { "x": 0, "y": 18, "w": 8, "h": 8 },
-      "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "fieldConfig": { "defaults": { "unit": "s", "min": 0 }, "overrides": [] },
-      "targets": [
-        { "refId": "A", "expr": "histogram_quantile(0.50, sum by (le) (rate(ticket_booking_db_seconds_bucket{namespace=\"$ns\"}[30s])))", "legendFormat": "p50" },
-        { "refId": "B", "expr": "histogram_quantile(0.95, sum by (le) (rate(ticket_booking_db_seconds_bucket{namespace=\"$ns\"}[30s])))", "legendFormat": "p95" }
-      ]
-    },
-    {
-      "type": "stat", "title": "Bilans (od startu podów)", "gridPos": { "x": 8, "y": 18, "w": 16, "h": 8 },
-      "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "options": { "reduceOptions": { "calcs": ["lastNotNull"] }, "colorMode": "value", "graphMode": "none", "textMode": "value_and_name" },
-      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 }, "overrides": [] },
-      "targets": [
-        { "refId": "A", "expr": "sum(ticket_bookings_processed_total{namespace=\"$ns\", status=\"confirmed\"})", "legendFormat": "potwierdzone" },
-        { "refId": "B", "expr": "sum(ticket_bookings_processed_total{namespace=\"$ns\", status=\"rejected\"})", "legendFormat": "odrzucone" },
-        { "refId": "C", "expr": "sum(ticket_messages_failed_total{namespace=\"$ns\"}) or vector(0)", "legendFormat": "nieudane próby" },
-        { "refId": "D", "expr": "sum(ticket_messages_reclaimed_total{namespace=\"$ns\"}) or vector(0)", "legendFormat": "przejęte (XAUTOCLAIM)" },
-        { "refId": "E", "expr": "max(ticket_dead_letters{namespace=\"$ns\"})", "legendFormat": "dead letter" }
+        { "refId": "A", "expr": "sum(ticket_bookings_processed_total{namespace=\"$ns\", status=\"confirmed\"}) or vector(0)", "legendFormat": "potwierdzone" },
+        { "refId": "B", "expr": "sum(ticket_bookings_processed_total{namespace=\"$ns\", status=\"rejected\"}) or vector(0)", "legendFormat": "odrzucone (brak miejsc)" },
+        { "refId": "C", "expr": "sum(ticket_requests_rejected_early_total{namespace=\"$ns\"}) or vector(0)", "legendFormat": "odrzucone od razu" },
+        { "refId": "D", "expr": "sum(ticket_messages_reclaimed_total{namespace=\"$ns\"}) or vector(0)", "legendFormat": "przejęte po awarii" },
+        { "refId": "E", "expr": "max(ticket_dead_letters{namespace=\"$ns\"}) or vector(0)", "legendFormat": "dead letter" }
       ]
     },
 
-    { "type": "row", "title": "Skalowanie", "gridPos": { "x": 0, "y": 26, "w": 24, "h": 1 }, "collapsed": false, "panels": [] },
+    { "type": "row", "title": "Ruch", "gridPos": { "x": 0, "y": 6, "w": 24, "h": 1 }, "collapsed": false, "panels": [] },
     {
-      "type": "timeseries", "title": "Liczba podów (gotowe) i decyzja HPA", "gridPos": { "x": 0, "y": 27, "w": 12, "h": 9 },
+      "type": "timeseries", "title": "Żądania na sekundę", "gridPos": { "x": 0, "y": 7, "w": 12, "h": 11 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "decimals": 0, "custom": { "lineInterpolation": "stepAfter" } }, "overrides": [] },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["max", "lastNotNull"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "reqps", "min": 0, "decimals": 0, "custom": { "lineWidth": 4, "fillOpacity": 12, "showPoints": "never", "spanNulls": true } },
+        "overrides": []
+      },
       "targets": [
-        { "refId": "A", "expr": "kube_deployment_status_replicas_available{namespace=\"$ns\"}", "legendFormat": "{{deployment}} (gotowe)" },
-        { "refId": "B", "expr": "kube_horizontalpodautoscaler_status_desired_replicas{namespace=\"$ns\"}", "legendFormat": "{{horizontalpodautoscaler}} (docelowo)" }
+        { "refId": "A", "expr": "sum(rate(http_requests_total{namespace=\"$ns\", handler=\"/api/ticket-requests\", method=\"POST\"}[30s])) or vector(0)", "legendFormat": "rezerwacje (POST)" },
+        { "refId": "B", "expr": "sum(rate(http_requests_total{namespace=\"$ns\", handler=\"/api/ticket-requests/{request_id}\", method=\"GET\"}[30s])) or vector(0)", "legendFormat": "sprawdzanie statusu" },
+        { "refId": "C", "expr": "sum(rate(http_requests_total{namespace=\"$ns\", handler!~\"/api/ticket-requests.*|unmatched\"}[30s])) or vector(0)", "legendFormat": "oferta i konto" }
       ]
     },
     {
-      "type": "timeseries", "title": "CPU kontenerów", "gridPos": { "x": 12, "y": 27, "w": 12, "h": 9 },
+      "type": "timeseries", "title": "Czas odpowiedzi p95", "gridPos": { "x": 12, "y": 7, "w": 12, "h": 11 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "fieldConfig": { "defaults": { "unit": "short", "min": 0, "custom": { "stacking": { "mode": "normal" }, "fillOpacity": 20 } }, "overrides": [] },
-      "description": "Rdzenie CPU zsumowane po kontenerze (wszystkie repliki). Postgres z limitem 1 rdzenia był sufitem w diagnozie gorącego wiersza.",
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["max", "lastNotNull"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "s", "min": 0, "custom": { "lineWidth": 4, "fillOpacity": 0, "showPoints": "never", "spanNulls": true } },
+        "overrides": []
+      },
       "targets": [
-        { "refId": "A", "expr": "sum by (container) (rate(container_cpu_usage_seconds_total{namespace=\"$ns\", container!=\"\", container!=\"POD\"}[30s]))", "legendFormat": "{{container}}" }
+        { "refId": "A", "expr": "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{namespace=\"$ns\", handler=\"/api/ticket-requests\", method=\"POST\"}[30s])))", "legendFormat": "rezerwacje (POST)" },
+        { "refId": "B", "expr": "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{namespace=\"$ns\", handler=\"/api/ticket-requests/{request_id}\", method=\"GET\"}[30s])))", "legendFormat": "sprawdzanie statusu" },
+        { "refId": "C", "expr": "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{namespace=\"$ns\", handler!~\"/api/ticket-requests.*|unmatched\"}[30s])))", "legendFormat": "oferta i konto" }
+      ]
+    },
+
+    { "type": "row", "title": "Kolejka i zapis do bazy", "gridPos": { "x": 0, "y": 18, "w": 24, "h": 1 }, "collapsed": false, "panels": [] },
+    {
+      "type": "timeseries", "title": "Długość kolejki", "gridPos": { "x": 0, "y": 19, "w": 12, "h": 11 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["max", "lastNotNull"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "none", "min": 0, "decimals": 0, "custom": { "lineWidth": 4, "fillOpacity": 20, "showPoints": "never", "spanNulls": true } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "czeka w kolejce" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } }] },
+          { "matcher": { "id": "byName", "options": "przetwarzane teraz" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "blue" } }] }
+        ]
+      },
+      "targets": [
+        { "refId": "A", "expr": "max(ticket_queue_length{namespace=\"$ns\"})", "legendFormat": "czeka w kolejce" },
+        { "refId": "B", "expr": "max(ticket_queue_pending{namespace=\"$ns\"})", "legendFormat": "przetwarzane teraz" }
+      ]
+    },
+    {
+      "type": "timeseries", "title": "Zapisane rezerwacje na sekundę", "gridPos": { "x": 12, "y": 19, "w": 12, "h": 11 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["max", "lastNotNull"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "ops", "min": 0, "decimals": 0, "custom": { "lineWidth": 4, "fillOpacity": 12, "showPoints": "never", "spanNulls": true } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "potwierdzone" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } }] },
+          { "matcher": { "id": "byName", "options": "odrzucone (brak miejsc)" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } }] }
+        ]
+      },
+      "targets": [
+        { "refId": "A", "expr": "sum(rate(ticket_bookings_processed_total{namespace=\"$ns\", status=\"confirmed\"}[30s])) or vector(0)", "legendFormat": "potwierdzone" },
+        { "refId": "B", "expr": "sum(rate(ticket_bookings_processed_total{namespace=\"$ns\", status=\"rejected\"}[30s])) or vector(0)", "legendFormat": "odrzucone (brak miejsc)" }
+      ]
+    },
+    {
+      "type": "timeseries", "title": "Zgłoszenia: do kolejki i odrzucone od razu", "gridPos": { "x": 0, "y": 30, "w": 12, "h": 11 },
+      "description": "Odrzucone od razu = Booking API zobaczyło flagę „wyprzedane” i odpowiedziało 200 bez kolejki. Do kolejki = pozostałe odpowiedzi 2xx na POST /api/ticket-requests (202).",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["max", "lastNotNull"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "reqps", "min": 0, "decimals": 0, "custom": { "lineWidth": 4, "fillOpacity": 25, "showPoints": "never", "spanNulls": true, "stacking": { "mode": "normal" } } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "do kolejki (202)" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } }] },
+          { "matcher": { "id": "byName", "options": "odrzucone od razu (200)" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "blue" } }] }
+        ]
+      },
+      "targets": [
+        { "refId": "A", "expr": "clamp_min(sum(rate(http_requests_total{namespace=\"$ns\", handler=\"/api/ticket-requests\", method=\"POST\", status=\"2xx\"}[30s])) - (sum(rate(ticket_requests_rejected_early_total{namespace=\"$ns\"}[30s])) or vector(0)), 0)", "legendFormat": "do kolejki (202)" },
+        { "refId": "B", "expr": "sum(rate(ticket_requests_rejected_early_total{namespace=\"$ns\"}[30s])) or vector(0)", "legendFormat": "odrzucone od razu (200)" }
+      ]
+    },
+    {
+      "type": "timeseries", "title": "Czas od przyjęcia (202) do wyniku", "gridPos": { "x": 12, "y": 30, "w": 12, "h": 11 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["max", "lastNotNull"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "s", "min": 0, "custom": { "lineWidth": 4, "fillOpacity": 0, "showPoints": "never", "spanNulls": true } },
+        "overrides": []
+      },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.50, sum by (le) (rate(ticket_booking_end_to_end_seconds_bucket{namespace=\"$ns\"}[30s])))", "legendFormat": "mediana (p50)" },
+        { "refId": "B", "expr": "histogram_quantile(0.95, sum by (le) (rate(ticket_booking_end_to_end_seconds_bucket{namespace=\"$ns\"}[30s])))", "legendFormat": "p95" }
+      ]
+    },
+
+    { "type": "row", "title": "Skalowanie", "gridPos": { "x": 0, "y": 41, "w": 24, "h": 1 }, "collapsed": false, "panels": [] },
+    {
+      "type": "timeseries", "title": "Liczba podów", "gridPos": { "x": 0, "y": 42, "w": 12, "h": 11 },
+      "description": "Linie ciągłe: pody gotowe. Linie przerywane: liczba, której chce autoskaler (HPA / KEDA).",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["max", "lastNotNull"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "none", "min": 0, "decimals": 0, "custom": { "lineWidth": 4, "fillOpacity": 0, "showPoints": "never", "spanNulls": true, "lineInterpolation": "stepAfter" } },
+        "overrides": [
+          { "matcher": { "id": "byRegexp", "options": ".*docelowo.*" }, "properties": [
+            { "id": "custom.lineStyle", "value": { "fill": "dash", "dash": [10, 10] } },
+            { "id": "custom.lineWidth", "value": 2 }
+          ] },
+          { "matcher": { "id": "byRegexp", "options": "^worker.*" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "purple" } }] },
+          { "matcher": { "id": "byRegexp", "options": "^booking.*" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } }] },
+          { "matcher": { "id": "byRegexp", "options": "^core.*" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } }] },
+          { "matcher": { "id": "byRegexp", "options": "^monolith.*" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "yellow" } }] }
+        ]
+      },
+      "targets": [
+        { "refId": "A", "expr": "kube_deployment_status_replicas_available{namespace=\"$ns\", deployment=~\"worker|booking-api|core-api|monolith\"}", "legendFormat": "{{deployment}}" },
+        { "refId": "B", "expr": "label_replace(label_replace(kube_horizontalpodautoscaler_status_desired_replicas{namespace=\"$ns\"}, \"name\", \"$1\", \"horizontalpodautoscaler\", \"(.*)\"), \"name\", \"worker\", \"name\", \"keda-hpa-worker\")", "legendFormat": "{{name}} docelowo" }
+      ]
+    },
+    {
+      "type": "timeseries", "title": "CPU (rdzenie)", "gridPos": { "x": 12, "y": 42, "w": 12, "h": 11 },
+      "description": "Rdzenie CPU zsumowane po kontenerze (wszystkie repliki).",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "options": {
+        "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["max", "lastNotNull"] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "none", "min": 0, "decimals": 2, "custom": { "lineWidth": 3, "fillOpacity": 25, "showPoints": "never", "spanNulls": true, "stacking": { "mode": "normal" } } },
+        "overrides": [
+          { "matcher": { "id": "byName", "options": "worker" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "purple" } }] },
+          { "matcher": { "id": "byName", "options": "booking-api" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } }] },
+          { "matcher": { "id": "byName", "options": "core-api" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } }] },
+          { "matcher": { "id": "byName", "options": "monolith" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "yellow" } }] },
+          { "matcher": { "id": "byName", "options": "postgres" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "blue" } }] },
+          { "matcher": { "id": "byName", "options": "redis" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }] }
+        ]
+      },
+      "targets": [
+        { "refId": "A", "expr": "sum by (container) (rate(container_cpu_usage_seconds_total{namespace=\"$ns\", container=~\"worker|booking-api|core-api|monolith|postgres|redis\"}[30s]))", "legendFormat": "{{container}}" }
+      ]
+    },
+
+    {
+      "type": "row", "title": "Szczegóły (rozwiń)", "gridPos": { "x": 0, "y": 53, "w": 24, "h": 1 }, "collapsed": true,
+      "panels": [
+        {
+          "type": "timeseries", "title": "Odsetek błędów 5xx", "gridPos": { "x": 0, "y": 54, "w": 12, "h": 10 },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["max", "lastNotNull"] },
+            "tooltip": { "mode": "multi", "sort": "desc" }
+          },
+          "fieldConfig": {
+            "defaults": { "unit": "percentunit", "min": 0, "custom": { "lineWidth": 4, "fillOpacity": 0, "showPoints": "never", "spanNulls": true } },
+            "overrides": []
+          },
+          "targets": [
+            { "refId": "A", "expr": "(sum by (service) (rate(http_requests_total{namespace=\"$ns\", status=\"5xx\"}[30s])) or sum by (service) (rate(http_requests_total{namespace=\"$ns\"}[30s])) * 0) / sum by (service) (rate(http_requests_total{namespace=\"$ns\"}[30s]))", "legendFormat": "{{service}}" }
+          ]
+        },
+        {
+          "type": "timeseries", "title": "Transakcja w bazie (z czekaniem na blokadę)", "gridPos": { "x": 12, "y": 54, "w": 12, "h": 10 },
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "options": {
+            "legend": { "displayMode": "table", "placement": "bottom", "showLegend": true, "calcs": ["max", "lastNotNull"] },
+            "tooltip": { "mode": "multi", "sort": "desc" }
+          },
+          "fieldConfig": {
+            "defaults": { "unit": "s", "min": 0, "custom": { "lineWidth": 4, "fillOpacity": 0, "showPoints": "never", "spanNulls": true } },
+            "overrides": []
+          },
+          "targets": [
+            { "refId": "A", "expr": "histogram_quantile(0.50, sum by (le) (rate(ticket_booking_db_seconds_bucket{namespace=\"$ns\"}[30s])))", "legendFormat": "mediana (p50)" },
+            { "refId": "B", "expr": "histogram_quantile(0.95, sum by (le) (rate(ticket_booking_db_seconds_bucket{namespace=\"$ns\"}[30s])))", "legendFormat": "p95" }
+          ]
+        }
       ]
     }
   ]

@@ -1,16 +1,21 @@
 <#
 Wdrożenie Ticketline na lokalny klaster k3d - jedna komenda z katalogu głównego repo:
 
-    .\k8s\deploy.ps1                       # budowa obrazów + import do k3d + helm upgrade --install
-    .\k8s\deploy.ps1 -SkipBuild            # tylko helm (np. po zmianie values)
-    .\k8s\deploy.ps1 -Values values-static.yaml   # scenariusz B (stała liczba podów)
+    .\k8s\deploy.ps1                          # budowa obrazów + import do k3d + helm upgrade --install
+    .\k8s\deploy.ps1 -SkipBuild               # tylko helm (np. po zmianie values)
+    .\k8s\deploy.ps1 -Scenario C              # scenariusz badania: A, A+, B albo C (k8s/scenarios/*.yaml)
+    .\k8s\deploy.ps1 -Scenario C -Set worker.bookingMode=single   # dodatkowe nadpisania wartości
 
-Obrazy mają stały tag :dev, więc po przebudowie skrypt restartuje Deploymenty (rollout restart),
-żeby pody wzięły nową wersję obrazu.
+Przełączenie między monolitem (A, A+) a mikroserwisami (B, C) usuwa Deploymenty drugiej architektury;
+baza (PVC Postgresa) zostaje. Obrazy mają stały tag :dev, więc po przebudowie skrypt restartuje
+Deploymenty (rollout restart), żeby pody wzięły nową wersję obrazu.
 #>
 param(
     [switch]$SkipBuild,
-    [string]$Values = "",
+    [ValidateSet("", "A", "A+", "B", "C")]
+    [string]$Scenario = "",
+    [string]$Values = "",          # dodatkowy plik values (ścieżka względem katalogu repo)
+    [string[]]$Set = @(),          # dodatkowe --set klucz=wartość
     [string]$Cluster = "ticketline",
     [string]$Release = "ticketline",
     [string]$Namespace = "ticketline"
@@ -31,17 +36,17 @@ if ($context -ne "k3d-$Cluster") {
     throw "Aktywny kontekst kubectl to '$context', oczekiwano 'k3d-$Cluster'. Użyj: kubectl config use-context k3d-$Cluster"
 }
 
-$services = @("core-api", "booking-api", "worker")
+$images = @("core-api", "booking-api", "worker", "monolith")
 
 if (-not $SkipBuild) {
-    foreach ($svc in $services) {
+    foreach ($svc in $images) {
         $dir = $svc -replace "-", "_"
         Invoke-Step "docker build ticketline/${svc}:dev" {
             docker build -q -t "ticketline/${svc}:dev" -f "backend/$dir/Dockerfile" backend
         }
     }
-    $images = $services | ForEach-Object { "ticketline/${_}:dev" }
-    Invoke-Step "k3d image import" { k3d image import @images -c $Cluster }
+    $tags = $images | ForEach-Object { "ticketline/${_}:dev" }
+    Invoke-Step "k3d image import" { k3d image import @tags -c $Cluster }
 }
 
 $helmArgs = @(
@@ -50,17 +55,26 @@ $helmArgs = @(
     "--set-file", "postgres.initSql=db/init.sql",
     "--wait", "--timeout", "5m"
 )
-if ($Values) { $helmArgs += @("-f", "k8s/ticketline/$Values") }
+if ($Scenario) {
+    $file = "k8s/scenarios/" + ($Scenario.ToLower() -replace '\+', '-plus') + ".yaml"
+    $helmArgs += @("-f", $file)
+    Write-Host "Scenariusz $Scenario ($file)" -ForegroundColor Yellow
+}
+if ($Values) { $helmArgs += @("-f", $Values) }
+foreach ($s in $Set) { $helmArgs += @("--set", $s) }
 Invoke-Step "helm upgrade --install" { helm @helmArgs }
 
-if (-not $SkipBuild) {
+# Restartujemy tylko Deploymenty aplikacji, które istnieją w tej architekturze.
+$deployments = kubectl -n $Namespace get deploy -o jsonpath='{.items[*].metadata.name}'
+$present = $images | Where-Object { ($deployments -split ' ') -contains $_ }
+if (-not $SkipBuild -and $present) {
     Invoke-Step "rollout restart" {
-        kubectl -n $Namespace rollout restart deployment/core-api deployment/booking-api deployment/worker
+        kubectl -n $Namespace rollout restart @($present | ForEach-Object { "deployment/$_" })
     }
-    foreach ($svc in $services) {
-        Invoke-Step "rollout status $svc" { kubectl -n $Namespace rollout status "deployment/$svc" --timeout=180s }
-    }
+}
+foreach ($svc in $present) {
+    Invoke-Step "rollout status $svc" { kubectl -n $Namespace rollout status "deployment/$svc" --timeout=300s }
 }
 
 kubectl -n $Namespace get pods,hpa
-Write-Host "`nGotowe. API przez Ingress: http://localhost:8080/api/events" -ForegroundColor Green
+Write-Host "`nGotowe. API przez Ingress: http://localhost:8080/api/events  |  smoke test: .\k8s\smoke.ps1" -ForegroundColor Green

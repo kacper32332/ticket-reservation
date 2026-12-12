@@ -142,6 +142,10 @@ def main():
     if not all(healthy):
         print("Serwisy nie są gotowe - sprawdź: docker compose ps / docker compose logs")
         raise SystemExit(1)
+    # Monolit (scenariusze A/A+): te same ścieżki, ale POST od razu zwraca wynik (200), bez kolejki.
+    mono = core_health.get("architecture") == "monolith"
+    if mono:
+        print("   architektura: monolit (rezerwacja synchroniczna)")
 
     print("== 2. Oferta")
     status, events = call("GET", f"{CORE}/api/events")
@@ -177,11 +181,16 @@ def main():
 
     print("== 5. Pojedyncza rezerwacja + idempotencja")
     body = {"event_id": event_id, "quantity": 1, "email": user_email, "request_id": f"{run}-single"}
-    status, _ = call("POST", f"{BOOKING}/api/ticket-requests", body)
-    results.append(check("POST zwraca 202", status == 202))
+    status, first = call("POST", f"{BOOKING}/api/ticket-requests", body)
+    if mono:
+        results.append(check("POST zwraca 200 z wynikiem", status == 200 and first.get("status") == "confirmed",
+                             f"(HTTP {status}, {first})"))
+    else:
+        results.append(check("POST zwraca 202", status == 202))
     results.append(check("status = confirmed", wait_for_status(body["request_id"])["status"] == "confirmed"))
-    call("POST", f"{BOOKING}/api/ticket-requests", body)
-    dup = wait_for_status(body["request_id"])
+    _, second = call("POST", f"{BOOKING}/api/ticket-requests", body)
+    # Monolit nie przechowuje „reason” w bazie - powód duplikatu widać tylko w odpowiedzi na POST.
+    dup = second if mono else wait_for_status(body["request_id"])
     results.append(check("duplikat rozpoznany", dup.get("reason") == "duplicate", str(dup)))
     status, mine = call("GET", f"{CORE}/api/users/me/bookings", token=user_token)
     results.append(check("GET /api/users/me/bookings", status == 200 and len(mine) == 1, f"({len(mine or [])} szt.)"))
@@ -222,7 +231,13 @@ def main():
     with ThreadPoolExecutor(a.parallel) as pool:
         sent = list(pool.map(book, range(a.requests)))
     print(f"   wysłano w {time.time() - start:.2f} s")
-    results.append(check("wszystkie przyjęte (202)", all(s == 202 for _, s in sent)))
+    # 202 = do kolejki; 200 = odrzucone od razu, bo worker zdążył już ustawić flagę „wyprzedane”.
+    early = sum(1 for _, s in sent if s == 200)
+    if mono:
+        print(f"   obsłużone synchronicznie (200 z wynikiem): {early}")
+    else:
+        print(f"   do kolejki: {a.requests - early}, odrzucone od razu (flaga „wyprzedane”): {early}")
+    results.append(check("wszystkie obsłużone (202 albo 200 z wynikiem)", all(s in (200, 202) for _, s in sent)))
     with ThreadPoolExecutor(a.parallel) as pool:
         final = [r["status"] for r in pool.map(lambda x: wait_for_status(x[0]), sent)]
     print(f"   kolejka opróżniona po {time.time() - start:.2f} s od startu")
@@ -239,7 +254,29 @@ def main():
     results.append(check("strumień pusty (XACK + XDEL)", metrics.get("queue_depth") == 0,
                          f"(queue_depth={metrics.get('queue_depth')})"))
 
-    if a.stream_tests:
+    if ev["available"] == 0:
+        print("== 6b. Wyprzedane: odpowiedź od razu, bez kolejki")
+        late_id = f"{run}-late"
+        status, late = call("POST", f"{BOOKING}/api/ticket-requests",
+                            {"event_id": event_id, "quantity": 1, "email": "late@test.pl", "request_id": late_id})
+        results.append(check("nowe zgłoszenie: 200 + rejected/sold_out",
+                             status == 200 and late.get("status") == "rejected" and late.get("reason") == "sold_out",
+                             f"(HTTP {status}, {late})"))
+        _, late_status = call("GET", f"{BOOKING}/api/ticket-requests/{late_id}")
+        _, metrics = call("GET", f"{CORE}/api/metrics")
+        results.append(check("status zapisany, nic nie trafiło do kolejki",
+                             late_status.get("reason") == "sold_out" and metrics.get("queue_depth") == 0,
+                             f"({late_status}, queue_depth={metrics.get('queue_depth')})"))
+        # Powtórka potwierdzonego zgłoszenia z kroku 5 nie może dostać „wyprzedane” (idempotencja).
+        status, replay = call("POST", f"{BOOKING}/api/ticket-requests", body)
+        results.append(check("powtórka potwierdzonego zgłoszenia zachowuje wynik",
+                             status == 200 and replay.get("status") == "confirmed", f"(HTTP {status}, {replay})"))
+    else:
+        print("== 6b. pominięte: wydarzenie nie zostało wyprzedane (--requests < --capacity)")
+
+    if a.stream_tests and mono:
+        print("== 7-8. pominięte: monolit nie ma kolejki (Redis Streams)")
+    elif a.stream_tests:
         results.extend(stream_tests(run, event_id))
 
     print(f"\nWynik: {sum(results)}/{len(results)} OK")

@@ -3,10 +3,12 @@
 | Plik | Co |
 | --- | --- |
 | `k3d-cluster.yaml` | lokalny klaster k3d `ticketline` (1 server + 2 agenty, Ingress na `localhost:8080`) |
-| `deploy.ps1` | budowa obrazów → `k3d image import` → `helm upgrade --install` → rollout |
-| `ticketline/` | Helm chart: PostgreSQL, Redis, Core API, Booking API, worker, Ingress |
-| `ticketline/values.yaml` | domyślne wartości = scenariusz **C** (HPA dla API, KEDA dla workera) |
-| `ticketline/values-static.yaml` | scenariusz **B** (stała liczba podów) |
+| `deploy.ps1` | budowa obrazów → `k3d image import` → `helm upgrade --install` → rollout; `-Scenario A/A+/B/C` |
+| `smoke.ps1` | smoke test w klastrze dla bieżącej architektury (monolit albo mikroserwisy) |
+| `bench.ps1` | seria pomiarów przepustowości zapisu (tylko mikroserwisy) |
+| `ticketline/` | Helm chart: PostgreSQL, Redis, Core API, Booking API, worker, monolit, Ingress, monitoring |
+| `ticketline/values.yaml` | wartości domyślne (development): mikroserwisy z HPA i KEDA |
+| `scenarios/*.yaml` | scenariusze badania A, A+, B, C z równym budżetem (`scenarios/_budzet.md`) |
 
 ## Szybki start
 
@@ -21,7 +23,7 @@ k3d cluster create --config k8s/k3d-cluster.yaml
 ```
 
 ```powershell
-kubectl -n ticketline exec deploy/core-api -- python scripts/smoke_check.py --requests 200 --capacity 20 --parallel 50
+.\k8s\smoke.ps1 --requests 200 --capacity 20 --parallel 50
 ```
 
 API przez Ingress: http://localhost:8080/api/events (rezerwacje: `/api/ticket-requests`).
@@ -32,8 +34,34 @@ Inne warianty:
 .\k8s\deploy.ps1 -SkipBuild
 ```
 
+## Scenariusze badania (A, A+, B, C)
+
+| Scenariusz | Architektura | Skalowanie | Pody aplikacji |
+| --- | --- | --- | --- |
+| A | monolit, zapis synchroniczny | stała liczba | monolith 8 |
+| A+ | monolit, zapis synchroniczny | HPA | monolith 3–8 |
+| B | mikroserwisy, kolejka + paczkowanie | stała liczba | core 2 + booking 4 + worker 2 |
+| C | mikroserwisy, kolejka + paczkowanie | HPA + KEDA | core 1–2 + booking 1–4 + worker 1–2 |
+
+Każdy pod ma limit 0,5 CPU, więc maksymalny budżet to zawsze 4 rdzenie (szczegóły w `scenarios/_budzet.md`).
+Monolit ma **te same ścieżki API**, tylko `POST /api/ticket-requests` od razu zwraca wynik (200).
+Dzięki temu ten sam skrypt testowy i ten sam dashboard działają w każdym scenariuszu.
+
 ```powershell
-.\k8s\deploy.ps1 -Values values-static.yaml
+.\k8s\deploy.ps1 -Scenario A
+```
+
+```powershell
+.\k8s\smoke.ps1 --requests 2000 --capacity 200 --parallel 100
+```
+
+Przełączenie monolit ↔ mikroserwisy usuwa Deploymenty drugiej architektury, a baza zostaje. **Przed
+pomiarem poczekaj, aż liczba podów się ustabilizuje.** Tuż po wdrożeniu A+ HPA zmniejsza liczbę replik
+z 8 do 3, a żądania trafiające w wyłączane pody kończą się błędem. Dodatkowe nadpisania, np. wariant C
+bez paczkowania:
+
+```powershell
+.\k8s\deploy.ps1 -Scenario C -Set worker.bookingMode=single
 ```
 
 ```powershell
@@ -107,6 +135,11 @@ Grafana (login `admin` / `admin`, dashboard **Ticketline — flash crowd**). Kom
 ```powershell
 kubectl -n monitoring port-forward svc/monitoring-grafana 3000:80
 ```
+
+Na prezentację: tryb kiosk (bez menu Grafany) i powiększenie przeglądarki `Ctrl +` do 125–150%.
+Dashboard ma 2 panele w rzędzie, więc przy powiększeniu nadal się mieści:
+http://localhost:3000/d/ticketline?orgId=1&kiosk&from=now-15m&to=now
+(`Esc` wychodzi z trybu kiosk; na jasnym projektorze można dopisać `&theme=light`).
 
 Otwórz http://localhost:3000. Po `k3d cluster start` Grafana potrzebuje kilku minut na start. Jeśli port-forward
 zgłasza „connection refused”, sprawdź `kubectl -n monitoring get pods` i poczekaj na `3/3`. Liveness

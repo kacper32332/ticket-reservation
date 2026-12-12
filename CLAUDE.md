@@ -76,6 +76,13 @@ Podział wg **charakterystyki obciążenia**:
    **Arq odrzucony** — sorted set, którego KEDA nie widzi.
 4. **Status rezerwacji w Redisie:** hash `booking:{request_id}` (`status`, opcjonalnie `reason`, TTL 1 h).
    Klient odpytuje `GET /api/ticket-requests/{id}` w Booking API (czyta tylko Redisa).
+   **Flaga „wyprzedane”** (2026-12-01): worker po COMMIT, gdy baza potwierdzi `available = 0`, ustawia
+   `event:{id}:sold_out` (TTL 10 min, w tym samym pipeline co statusy). Booking API sprawdza flagę i robi
+   `XADD` w jednym skrypcie Lua (`booking_api/producer.py`, atomowo, jedno okrążenie) — przy fladze
+   zwraca od razu **200** `rejected`/`sold_out` (zapisuje też status), bez kolejki; powtórka zgłoszenia,
+   które ma już wynik, dostaje ten wynik (idempotencja). Baza zostaje ostatecznym arbitrem — flaga tylko
+   skraca drogę zgłoszeniom bez szans. Core API kasuje flagę przy tworzeniu wydarzenia. Metryka
+   `ticket_requests_rejected_early_total`. Booking API nadal nie łączy się z PostgreSQL.
 5. **Schemat bazy: źródłem prawdy jest `db/init.sql`.** Modele SQLAlchemy w `shared/models.py` tylko go
    mapują — **nie używamy `create_all`**. Zmiana schematu = zmiana `init.sql` + modelu + `docker compose down -v`.
 6. **Monorepo z `backend/shared/`:** wszystkie serwisy importują `shared.*`; każdy serwis ma własny
@@ -96,7 +103,8 @@ fastapi/                          # C:\Users\Kacper\Desktop\fastapi (Windows)
 ├── .dockerignore                 # ważne: wyklucza node_modules z Windowsa z kontekstu frontendu
 ├── Dockerfile.frontend           # node:25-alpine, vite dev server
 ├── db/init.sql                   # schemat + dane startowe (3 wydarzenia)
-├── k8s/                          # k3d-cluster.yaml, deploy.ps1, README.md, ticketline/ (Helm chart)
+├── k8s/                          # k3d-cluster.yaml, deploy.ps1, smoke.ps1, bench.ps1, README.md,
+│                                 # ticketline/ (Helm chart), scenarios/ (A, A+, B, C + budżet)
 ├── frontend/                     # React + Vite; MASTER.md (system wizualny), src/{lib,pages,components,styles}
 └── backend/
     ├── requirements.txt          # wspólne: fastapi[standard], redis[hiredis], sqlalchemy[asyncio], asyncpg
@@ -105,6 +113,7 @@ fastapi/                          # C:\Users\Kacper\Desktop\fastapi (Windows)
     ├── core_api/                 # Dockerfile, main.py, dependencies.py (JWT), routers/{auth,events,users}.py
     ├── booking_api/              # Dockerfile, main.py, producer.py
     ├── worker/                   # Dockerfile, main.py (pętla), tasks.py, services.py (logika DB)
+    ├── monolith/                 # Dockerfile, main.py — monolit do scenariuszy A/A+ (te same ścieżki API)
     └── scripts/smoke_check.py    # test end-to-end (tylko stdlib)
 ```
 
@@ -134,7 +143,7 @@ Swagger: http://localhost:8001/docs (Core), http://localhost:8000/docs (Booking)
 | | `GET /api/users/bookings?email=` | **deprecated**, bez logowania — do usunięcia po zmianie frontendu |
 | | `GET /api/metrics` | `queue_depth`, `events_processed`, `tickets_sold`, `capacity` |
 | Booking :8000 | `GET /health` | połączenie z Redisem |
-| | `POST /api/ticket-requests` | body: `event_id`, `quantity` (1–8), `email`, opcjonalnie `request_id` → 202 |
+| | `POST /api/ticket-requests` | body: `event_id`, `quantity` (1–8), `email`, opcjonalnie `request_id` → 202 `queued` + `position` (długość kolejki); **200** z wynikiem od razu, gdy wydarzenie wyprzedane (flaga) albo zgłoszenie ma już wynik |
 | | `GET /api/ticket-requests/{request_id}` | `queued` / `confirmed` / `rejected` + `reason` (`sold_out`, `event_not_found`, `duplicate`) |
 
 ## 6. Uruchamianie i testowanie
@@ -152,8 +161,10 @@ docker compose down -v            # reset bazy (init.sql wykonuje się tylko na 
 - `smoke_check.py`: health → oferta → rejestracja/logowanie/uprawnienia (401/403) → nowe wydarzenie
   (admin) → pojedyncza rezerwacja + duplikat + `me/bookings` → N równoległych rezerwacji (brak overbookingu,
   nic nie zgubione, strumień pusty). `--stream-tests` (~40 s): dead letter + osierocona wiadomość
-  odzyskana przez `XAUTOCLAIM`. Każde uruchomienie tworzy nowe wydarzenie. Ostatni wynik: 23/23 OK
-  (200 żądań, 3 workery, `--stream-tests`).
+  odzyskana przez `XAUTOCLAIM`. Każde uruchomienie tworzy nowe wydarzenie. Ostatni wynik (compose,
+  2026-12-01): **28/28 OK** (200 żądań, 20 miejsc, 3 workery, `--stream-tests`); krok 6b sprawdza flagę
+  „wyprzedane” (200 od razu, nic w kolejce, powtórka potwierdzonego zgłoszenia zachowuje wynik).
+  W tym przebiegu 176 z 200 zgłoszeń odrzucone od razu, do kolejki trafiły 24.
 - Auth (dev): `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD` w `docker-compose.yml`; konto admina tworzy
   Core API przy starcie (`ensure_admin_account`, `ON CONFLICT DO NOTHING`). Hasła: Argon2id (`pwdlib`).
 - **Lokalny Kubernetes (k3d 5.9, k3s v1.35):** klaster `ticketline` = 1 server + 2 agenty, kontekst
@@ -167,10 +178,10 @@ docker compose down -v            # reset bazy (init.sql wykonuje się tylko na 
   (agenty wiszą na „failed to get CA certs”) — config ma `--kubelet-arg=fail-cgroupv1=false`.
   Docker Desktop ma ~8 GB RAM: przy pracy z klastrem zatrzymać compose (`docker compose stop`).
   Helm 4.1 zainstalowany. **Wdrożenie:** `.\k8s\deploy.ps1` (build → `k3d image import` → helm →
-  rollout restart; `-SkipBuild`, `-Values values-static.yaml`), namespace `ticketline`. Smoke test
+  rollout restart; `-SkipBuild`, `-Scenario A|A+|B|C`, `-Set k=v`), namespace `ticketline`. Smoke test
   w klastrze: `kubectl -n ticketline exec deploy/core-api -- python scripts/smoke_check.py` (obraz Core API
-  zawiera `scripts/`; Service'y na porcie 8000, więc domyślne adresy działają). Ostatni wynik: 20/20 OK
-  (także 6000 żądań / 3000 miejsc). **KEDA 2.21.1** zainstalowana w namespace `keda` (`k8s/README.md`).
+  zawiera `scripts/`; Service'y na porcie 8000, więc domyślne adresy działają). Ostatni wynik: 28/28 OK
+  (2026-12-01, 2000 żądań / 200 miejsc, `--stream-tests`). **KEDA 2.21.1** zainstalowana w namespace `keda` (`k8s/README.md`).
   **Grafana:** `kubectl -n monitoring port-forward svc/monitoring-grafana 3000:80` → http://localhost:3000
   (`admin`/`admin`, dashboard „Ticketline — flash crowd”).
   Pomiar przepustowości zapisu: `kubectl -n ticketline exec deploy/core-api -- python scripts/throughput_check.py --events 4`;
@@ -219,10 +230,20 @@ i dobrze wygląda na zrzutach” i wraca dopiero po pomiarach. Nie dodajemy rzec
        m.in. czas end-to-end 202 → wynik). Lista metryk: `k8s/README.md`. Pierwszy pomiar (6000 rez.):
        booking 548 RPS, p95 POST 171 ms, 0 × 5xx, XLEN do 4853, 89 rez./s, e2e p95 88 s, worker 1→10,
        Postgres 1,0 CPU (limit). Brak: metryki samego Postgresa (postgres_exporter — opcjonalnie).
-3. [ ] **Wariant monolitu do porównań:** `backend/monolith/main.py` — routery z `core_api` + synchroniczny
-       `POST /api/bookings` wołający `worker.services.book_tickets()` (ta sama logika). Osobny Dockerfile,
-       profil `monolith` w compose, osobny release w Helmie. Zasada „Booking API bez Postgresa” nie dotyczy
-       monolitu (osobny artefakt).
+3. [x] **Wariant monolitu i scenariusze A/A+/B/C** (2026-12-12). `backend/monolith/` (main.py, Dockerfile):
+       routery Core API + **te same ścieżki** `POST/GET /api/ticket-requests`, tylko POST zapisuje
+       synchronicznie przez `worker.services.book_tickets()` (tryb single) i od razu zwraca **200** z wynikiem;
+       GET czyta status z bazy; bez Redisa (flaga „wyprzedane” pomijana, `app.state.redis = None`); te same
+       metryki co mikroserwisy. Chart: `architecture: microservices|monolith` (`templates/monolith.yaml`,
+       pozostałe komponenty i Redis tylko w mikroserwisach; Ingress kieruje całe `/api` do monolitu).
+       Scenariusze: `k8s/scenarios/{a,a-plus,b,c}.yaml` + `_budzet.md` (równy budżet, sekcja 8).
+       Wdrożenie: `.\k8s\deploy.ps1 -Scenario A|A+|B|C` (+ `-Set klucz=wartość`), smoke dla bieżącej
+       architektury: `.\k8s\smoke.ps1` (wykrywa monolit po `/health`). Compose: `docker compose --profile
+       monolith up -d monolith` (port 8002). Dashboard: zapytania po ścieżkach API, nie po nazwie serwisu.
+       Wyniki smoke (2000 rez. / 200 miejsc): A 25/25, A+ 25/25, B 28/28, C 28/28 (B i C z `--stream-tests`).
+       Uwaga: A+ tuż po wdrożeniu dał 24/25 (2 odpowiedzi bez 200 przy wyłączaniu podów przez HPA 8 → 3;
+       nic nie zginęło) — **przed pomiarem czekać na ustabilizowanie liczby podów**.
+       `k8s/bench.ps1` działa tylko dla mikroserwisów (KEDA, Redis).
 4. [ ] **Locust:** `LoadTestShape` dla skoku 0 → 2000 (poziomy 100/500/1000/2000), `FastHttpUser`,
        tryb rozproszony, mieszany ruch (~80% przegląda ofertę, ~20% rezerwuje + polling statusu).
        Generator poza klastrem. Scenariusze z sekcji 8.
@@ -254,7 +275,19 @@ i dobrze wygląda na zrzutach” i wraca dopiero po pomiarach. Nie dodajemy rzec
        transakcje po kolei), ale sufit jest teraz ponad tempem generatora (~430/s z jednego poda) —
        w normalnym teście kolejka prawie nie rośnie. **Do przemyślenia:** KEDA (`targetStreamLength: 50`)
        nadal dokłada do 10 podów, choć 1 worker opróżnia ~2,4 tys./s — próg skalowania do ustalenia
-       przy pomiarach. Nie zrobione: wstępne odrzucanie „wyprzedane” w Redisie (Lua `DECRBY`).
+       przy pomiarach. **Zrobione: flaga „wyprzedane”** (decyzja nr 4). Nie zrobione: licznik miejsc
+       w Redisie (Lua `DECRBY`) — wymaga synchronizacji z bazą, zostaje jako kierunek rozwoju.
+       Frontend: kwit pokazuje wynik od razu przy 200 i przybliżoną liczbę zgłoszeń przed klientem.
+       Wdrożone na k3d 2026-12-01: smoke w klastrze **28/28 OK** (2000 żądań / 200 miejsc /
+       `--stream-tests`): **1789 z 2000 odrzuconych od razu**, do kolejki 211, kolejka pusta po 6,7 s.
+       Dashboard: panel „Zgłoszenia: do kolejki i odrzucone od razu” + pozycja w „Bilansie”.
+       **Porównanie trybów pod tym samym obciążeniem (k3d, 2026-12-02, 6000 rez. / 6000 miejsc,
+       `--parallel 200`, wysyłka ~15 s, KEDA + HPA włączone)** — do zrzutów z Grafany:
+       | tryb | maks. XLEN | worker (pody) | booking (pody) | przetworzone/s (maks.) | e2e p95 | CPU Postgresa | 5xx | kolejka pusta po |
+       | batch (22:52) | 15 | 1 (KEDA nie musiała skalować) | 2 → 5 | 392 | 0,05 s | 0,13 rdzenia | 0 | 27 s |
+       | single (22:56) | 4133 | 1 → 2 → 4 → 8 → 10 (pierwsza reakcja ~17 s) | 1 → 8 | 111 | 43 s | 1,4 rdzenia | 0 | 60 s |
+       Wniosek do pracy: autoskalowanie działa (single), ale lepiej usunąć wąskie gardło (batch) — wtedy
+       kolejka nie rośnie i dokładanie workerów nie jest potrzebne; skalują się tylko API (HPA po CPU).
 7. [ ] **Osobni użytkownicy bazy dla serwisów** (granty w `init.sql`): worker pisze do `bookings`
        i zmienia `events.available`, Core API czyta oraz zarządza `events` i `users`. Odpowiedź na zarzut
        „rozproszonego monolitu” przy wzorcu Shared Database.
@@ -279,10 +312,17 @@ Stąd **cztery scenariusze**:
 
 | Scenariusz | Architektura | Zapis rezerwacji | Skalowanie |
 | --- | --- | --- | --- |
-| A | monolit | synchroniczny | stała liczba replik |
-| A+ | monolit | synchroniczny | HPA (CPU) |
-| B | mikroserwisy | kolejka (Redis Streams) | stała liczba podów |
-| C | mikroserwisy | kolejka (Redis Streams) | HPA + KEDA |
+| A | monolit | synchroniczny (single) | stała liczba replik: monolith 8 |
+| A+ | monolit | synchroniczny (single) | HPA (CPU 60%): monolith 3–8 |
+| B | mikroserwisy | kolejka (Redis Streams) + paczkowanie | stała: core 2 + booking 4 + worker 2 |
+| C | mikroserwisy | kolejka (Redis Streams) + paczkowanie | HPA (CPU 60%) + KEDA: core 1–2, booking 1–4, worker 1–2 |
+
+**Budżet (ustalony 2026-12-12, `k8s/scenarios/_budzet.md`):** każdy pod aplikacji ma requests 250m /
+limits 500m CPU, maks. 8 podów = **4 rdzenie warstwy aplikacji** w każdym scenariuszu; A+ i C mają to samo
+min (3) i maks. (8). Postgres (2 CPU) wspólny; Redis tylko w mikroserwisach (koszt tej architektury).
+KEDA w C: `targetStreamLength: 500` (po paczkowaniu 50 było za nisko) — do potwierdzenia pomiarem.
+Monolit nie paczkuje (każde żądanie HTTP = osobna transakcja; paczkowanie wymaga kolejki) — wpływ samego
+paczkowania oddziela wariant C z `-Set worker.bookingMode=single`.
 
 Porównania: A → A+ = zysk z samego autoskalowania; **A+ → C = zysk z kolejki i niezależnego skalowania
 (główny wynik)**; B → C = zysk z autoskalowania w mikroserwisach. Opcjonalnie „monolit + kolejka”
@@ -305,7 +345,8 @@ klastrem, rozgrzewka, reset bazy między przebiegami, 3–5 powtórzeń (mediana
 **Mierzyć:** p50/p95/p99 osobno dla przeglądania, przyjęcia rezerwacji i statusu; odsetek błędów
 i timeoutów, RPS, głębokość kolejki w czasie, czas opróżnienia kolejki, liczba podów i CPU w czasie,
 czas powrotu do normy, czas end-to-end (202 → potwierdzenie; tu monolit wygra przy małym ruchu — opisać),
-bilans końcowy `liczba 202 = confirmed + rejected`, brak overbookingu.
+bilans końcowy `liczba 202 + liczba 200 = confirmed + rejected` (200 = odrzucone od razu przez flagę
+„wyprzedane”), brak overbookingu. Osobno raportować odsetek odrzuconych od razu.
 
 **Część jakościowa (dyskusja):** tabela „co zyskujemy / co płacimy” — więcej komponentów, trudniejsze
 debugowanie przez kolejkę, spójność ostateczna (czekanie na status) vs niezależne skalowanie i wdrażanie,

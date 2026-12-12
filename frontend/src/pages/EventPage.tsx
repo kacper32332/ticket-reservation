@@ -11,8 +11,14 @@ import { Link } from "../lib/router";
 const MAX_TICKETS = 8;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-/** Bieżące zgłoszenie - trzymane w sessionStorage, żeby odświeżenie strony nie gubiło kwitu. */
-type ActiveRequest = { requestId: string; quantity: number };
+/** Bieżące zgłoszenie - trzymane w sessionStorage, żeby odświeżenie strony nie gubiło kwitu.
+ *  position: miejsce w kolejce w chwili wysłania; initial: wynik zwrócony od razu (np. wyprzedane). */
+type ActiveRequest = {
+	requestId: string;
+	quantity: number;
+	position?: number;
+	initial?: { status: "confirmed" | "rejected"; reason: string | null };
+};
 const storageKey = (eventId: string) => `ticketline.request.${eventId}`;
 
 function readActive(eventId: string): ActiveRequest | null {
@@ -35,12 +41,15 @@ function writeActive(eventId: string, value: ActiveRequest | null) {
 
 /** Odpytuje Booking API o status, coraz rzadziej (400 ms → maks. 3 s), aż do wyniku.
  *  Komponent używający hooka jest kluczowany po requestId, więc stan startuje od zera. */
-function useTicketStatus(requestId: string) {
-	const [phase, setPhase] = useState<StubPhase>("queued");
-	const [reason, setReason] = useState<string | null>(null);
+function useTicketStatus(requestId: string, initial?: ActiveRequest["initial"]) {
+	const [phase, setPhase] = useState<StubPhase>(initial?.status ?? "queued");
+	const [reason, setReason] = useState<string | null>(initial?.reason ?? null);
 	const [offline, setOffline] = useState(false);
+	const known = initial !== undefined;
 
 	useEffect(() => {
+		// Wynik przyszedł razem z odpowiedzią na zgłoszenie - nie ma czego odpytywać.
+		if (known) return;
 		let cancelled = false;
 		let delay = 400;
 		let timer = 0;
@@ -73,7 +82,7 @@ function useTicketStatus(requestId: string) {
 			cancelled = true;
 			window.clearTimeout(timer);
 		};
-	}, [requestId]);
+	}, [requestId, known]);
 
 	return { phase, reason, offline };
 }
@@ -86,7 +95,7 @@ type ActiveProps = {
 };
 
 function ActiveBooking({ event, active, onSettled, onReset }: ActiveProps) {
-	const status = useTicketStatus(active.requestId);
+	const status = useTicketStatus(active.requestId, active.initial);
 	const settled = status.phase !== "queued";
 
 	useEffect(() => {
@@ -102,6 +111,7 @@ function ActiveBooking({ event, active, onSettled, onReset }: ActiveProps) {
 				phase={status.phase}
 				reason={status.reason}
 				offline={status.offline}
+				position={active.position}
 			/>
 			<div className="booking__after">
 				{status.phase === "confirmed" && (
@@ -141,8 +151,16 @@ function BookingPanel({ event, onSettled }: { event: EventItem; onSettled: () =>
 		setSending(true);
 		const requestId = newRequestId();
 		try {
-			await requestTickets({ event_id: event.id, quantity, email: buyerEmail, request_id: requestId });
-			const next = { requestId, quantity };
+			const accepted = await requestTickets({
+				event_id: event.id,
+				quantity,
+				email: buyerEmail,
+				request_id: requestId,
+			});
+			const next: ActiveRequest =
+				accepted.status === "queued"
+					? { requestId, quantity, position: accepted.position }
+					: { requestId, quantity, initial: { status: accepted.status, reason: accepted.reason } };
 			writeActive(event.id, next);
 			setActive(next);
 		} catch (error) {

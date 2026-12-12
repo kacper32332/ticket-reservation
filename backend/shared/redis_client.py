@@ -22,8 +22,20 @@ STATUS_KEY_PREFIX = "booking:"
 STATUS_TTL_SECONDS = 60 * 60
 
 
+# Flaga „wyprzedane”: ustawia ją worker, gdy baza potwierdzi available = 0, a Booking API
+# sprawdza ją przed XADD i odrzuca żądanie od razu, bez kolejki. Baza dalej jest ostatecznym
+# arbitrem - flaga tylko skraca drogę zgłoszeniom bez szans. TTL sprawia, że nieaktualna flaga
+# (np. po resecie bazy przy zachowanym Redisie) sama zniknie; przy kolejnym „wyprzedane”
+# worker ustawi ją ponownie.
+SOLD_OUT_TTL_SECONDS = 10 * 60
+
+
 def status_key(request_id: str) -> str:
     return f"{STATUS_KEY_PREFIX}{request_id}"
+
+
+def sold_out_key(event_id: str) -> str:
+    return f"event:{event_id}:sold_out"
 
 
 def create_redis() -> Redis:
